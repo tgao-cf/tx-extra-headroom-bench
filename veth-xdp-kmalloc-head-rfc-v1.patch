@@ -45,16 +45,16 @@ index 07405863676a..0f54e2b6066f 100644
 -- 
 2.56.0
 
-From 913df539582fc2d061a3fa62d9eca960da37860c Mon Sep 17 00:00:00 2001
+From fe16e98705ec67357d78bc8ad1314b39fac5db23 Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:03:45 +0000
 Subject: [RFC PATCH net-next 2/4] veth: move the xdp_buff setup out of
  veth_convert_skb_to_xdp_buff()
 
-Move the xdp_buff setup from veth_convert_skb_to_xdp_buff() into a new
-helper, veth_xdp_init_buff(), which takes the rxq info as an argument.
-A following patch calls it again to set up the xdp_buff from a copy of
-the skb made after the XDP program has run.
+veth_convert_skb_to_xdp_buff() copies the skb if needed, then sets up
+the xdp_buff from it. A following patch also needs the second step for
+a copy made after the XDP program runs. Move it into a helper,
+veth_xdp_init_buff().
 
 No functional change.
 
@@ -125,7 +125,7 @@ index 601019ea1e82..62dedac69d8c 100644
 -- 
 2.56.0
 
-From 2c7e419c471315e4e812284edcf69d3c61d4e34c Mon Sep 17 00:00:00 2001
+From 40121d1897f2d213b3b88f650f30430bb243b107 Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:03:58 +0000
 Subject: [RFC PATCH net-next 3/4] veth: copy a kmalloced head only for XDP_TX
@@ -255,7 +255,7 @@ index 62dedac69d8c..742c8de4f537 100644
 -- 
 2.56.0
 
-From 76fb40ac0ed31cef27d6a0f08c6009d35742be16 Mon Sep 17 00:00:00 2001
+From 0bfdefbc8354c71d6ebe9b1d752215f5f1c29b22 Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:09:20 +0000
 Subject: [RFC PATCH net-next 4/4] selftests: net: veth: test native XDP with a
@@ -264,17 +264,18 @@ Subject: [RFC PATCH net-next 4/4] selftests: net: veth: test native XDP with a
 Check that native XDP on veth copies a locally generated skb for XDP_TX
 but not for XDP_PASS.
 
-The tx_extra_headroom series reserves XDP_PACKET_HEADROOM in the skbs
-that ping sends, because the veth peer has XDP. So only the kmalloced
-head can cause a copy. The test counts copies with the page_pool stats
-of the receiving veth, which allocates from its page_pool only to copy
-an skb.
+The receiving veth takes pages from its page_pool only to copy an skb,
+so the test counts copies with its rx_pp_alloc_fast and rx_pp_alloc_slow
+stats. Without page_pool stats, both cases skip this check.
 
-Add an XDP_PASS case that checks that all 5 pings get a reply and that
-no skb is copied. Extend the XDP_TX case to check that the frames sent
-back were copied. The XDP_PASS case uses static neighbours, because ARP
-packets get no XDP headroom and would be copied. Without page_pool
-stats, both cases skip the copy check.
+Add an XDP_PASS case. It pings the peer 5 times and checks that all
+pings get a reply and that veth copies no skb. The case needs the
+headroom that the tx_extra_headroom series reserves in skbs sent to a
+veth with XDP. Without it, veth copies every skb for lack of headroom.
+ARP packets get no such headroom, so the case uses static neighbours.
+
+Extend the XDP_TX case to check that veth copies the frames that it
+sends back.
 
 Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
 ---
