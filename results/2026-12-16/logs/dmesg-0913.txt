@@ -1,0 +1,3 @@
+[  794.676821] mlx5_core 0000:07:00.0: mlx5_fw_version_query:844:(pid 6099): fw query isn't supported by the FW
+[  794.682693] mlx5_core 0000:07:00.1: mlx5_fw_version_query:844:(pid 6099): fw query isn't supported by the FW
+[  795.004794] mlx5_core 0000:07:00.0: mlx5_fw_version_query:844:(pid 6099): fw query isn't supported by the FW

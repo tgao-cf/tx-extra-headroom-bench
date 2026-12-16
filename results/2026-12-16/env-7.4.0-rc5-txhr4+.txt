@@ -1,0 +1,27 @@
+== node0 (CloudLab xl170) 2026-12-16T08:56:53-07:00
+7.4.0-rc5-txhr4+
+BOOT_IMAGE=/boot/vmlinuz-7.4.0-rc5-txhr4+ root=UUID=ccb0832d-c80e-430f-b248-d117889f1992 ro console=ttyS1,115200 emulabcnet=98:f2:b3:cb:54:f0 mitigations=off workqueue.power_efficient=0
+CPU(s):                                  20
+On-line CPU(s) list:                     0-9
+Model name:                              Intel(R) Xeon(R) CPU E5-2640 v4 @ 2.40GHz
+Thread(s) per core:                      1
+Socket(s):                               1
+CPU(s) scaling MHz:                      100%
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-9
+governor: performance driver: intel_cpufreq no_turbo: 1
+energy_perf_bias: 0 MHz:  2394.581
+idle POLL disable=0
+idle C1 disable=0
+idle C1E disable=1
+idle C3 disable=1
+idle C6 disable=1
+uncore kHz: 2700000 2700000 wq power_efficient: N
+smt: off irqbalance: inactive
+net.core.default_qdisc = fq_codel
+net.core.netdev_budget = 300
+net.core.netdev_max_backlog = 1000
+net.core.rmem_default = 212992
+net.core.wmem_default = 212992
+net.core.bpf_jit_enable = 1
+net.core.busy_poll = 0

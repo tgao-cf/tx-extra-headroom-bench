@@ -1,0 +1,10 @@
+
+
+@copy: 2076490
+@napi_cpu[8]: 1
+@napi_cpu[4]: 3
+@napi_cpu[2]: 2076486
+@rcv_skb[kmalloc, 16]: 1
+@rcv_skb[kmalloc, 196]: 1
+@rcv_skb[kmalloc, 204]: 6
+@rcv_skb[kmalloc, 272]: 2076482

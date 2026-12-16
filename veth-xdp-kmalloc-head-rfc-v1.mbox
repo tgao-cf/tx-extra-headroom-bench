@@ -1,0 +1,683 @@
+From bbd2a1a43f48b313042c28bff4ca5618907c7ec1 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Wed, 9 Dec 2026 13:03:45 +0000
+Subject: [PATCH 1/3] veth: move the xdp_buff setup out of
+ veth_convert_skb_to_xdp_buff()
+
+The next patch copies some skbs after the XDP program has run, and then
+sets up the xdp_buff again from the copy. Move the setup into
+veth_xdp_init_buff(), which takes the rxq info as an argument.
+
+No functional change.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+ drivers/net/veth.c | 35 +++++++++++++++++++++--------------
+ 1 file changed, 21 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/net/veth.c b/drivers/net/veth.c
+index 601019ea1e82..62dedac69d8c 100644
+--- a/drivers/net/veth.c
++++ b/drivers/net/veth.c
+@@ -780,26 +780,15 @@ static void veth_xdp_get(struct xdp_buff *xdp)
+ 		netmem_inc_ref(skb_frag_netmem(&sinfo->frags[i]));
+ }
+ 
+-static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
+-					struct xdp_buff *xdp,
+-					struct sk_buff **pskb)
++static void veth_xdp_init_buff(struct xdp_buff *xdp,
++			       struct xdp_rxq_info *rxq, struct sk_buff *skb)
+ {
+-	struct sk_buff *skb = *pskb;
+ 	u32 frame_sz;
+ 
+-	if (skb_shared(skb) || skb_head_is_locked(skb) ||
+-	    skb_is_nonlinear(skb) ||
+-	    skb_headroom(skb) < XDP_PACKET_HEADROOM) {
+-		if (skb_pp_cow_data(rq->page_pool, pskb, XDP_PACKET_HEADROOM))
+-			goto drop;
+-
+-		skb = *pskb;
+-	}
+-
+ 	/* SKB "head" area always have tailroom for skb_shared_info */
+ 	frame_sz = skb_end_pointer(skb) - skb->head;
+ 	frame_sz += SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+-	xdp_init_buff(xdp, frame_sz, &rq->xdp_rxq);
++	xdp_init_buff(xdp, frame_sz, rxq);
+ 	xdp_prepare_buff(xdp, skb->head, skb_headroom(skb),
+ 			 skb_headlen(skb), true);
+ 
+@@ -809,6 +798,24 @@ static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
+ 	} else {
+ 		xdp_buff_clear_frags_flag(xdp);
+ 	}
++}
++
++static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
++					struct xdp_buff *xdp,
++					struct sk_buff **pskb)
++{
++	struct sk_buff *skb = *pskb;
++
++	if (skb_shared(skb) || skb_head_is_locked(skb) ||
++	    skb_is_nonlinear(skb) ||
++	    skb_headroom(skb) < XDP_PACKET_HEADROOM) {
++		if (skb_pp_cow_data(rq->page_pool, pskb, XDP_PACKET_HEADROOM))
++			goto drop;
++
++		skb = *pskb;
++	}
++
++	veth_xdp_init_buff(xdp, &rq->xdp_rxq, skb);
+ 	*pskb = skb;
+ 
+ 	return 0;
+-- 
+2.56.0
+
+
+From 848e8924a471538ad15c91cf39d37c865a027ef6 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Wed, 9 Dec 2026 13:03:58 +0000
+Subject: [PATCH 2/3] veth: copy a kmalloc'ed head only for XDP_TX and
+ XDP_REDIRECT
+
+veth_convert_skb_to_xdp_buff() copies an skb into the page_pool when
+skb_head_is_locked() is true, that is when the skb is cloned or its
+head is not a page fragment. A locally generated skb has a kmalloc'ed
+head. So native XDP on veth copies every such skb, also when it has
+XDP_PACKET_HEADROOM and the program returns XDP_PASS or XDP_DROP.
+
+Only XDP_TX and XDP_REDIRECT need the head in a page.
+veth_xdp_get() takes a page reference on it, and the skb is freed
+before the xdp_frame is sent. Commit 7c10131803e4 ("veth: Fix use
+after free in XDP_REDIRECT") fixed a use after free in AF_XDP after a
+kmalloc'ed head had reached XDP_REDIRECT. On XDP_PASS the skb goes up
+the stack as it is, and on XDP_DROP it is freed. Generic XDP does not
+check head_frag either.
+
+Check only skb_cloned() before the program. After the program, copy a
+kmalloc'ed head for XDP_TX and XDP_REDIRECT. Set skb->data and
+skb->len from the xdp_buff first, so that the copy keeps the changes
+of the program, metadata included. A failed copy drops the packet and
+counts it in rx_drops.
+
+A kmalloc'ed head can have more room than a page. A program could then
+make the packet longer than a page, and the copy would put the rest in
+a frag, also for a program without frags support. So for a kmalloc'ed
+head the program gets XDP_PACKET_HEADROOM and at most the size of a
+page, and the copy keeps the headroom that the program left. The copy
+is then linear and has the layout that a copy before the program had.
+A kmalloc'ed head that does not fit in a page is still copied before
+the program.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+ drivers/net/veth.c | 48 +++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/veth.c b/drivers/net/veth.c
+index 62dedac69d8c..bedd4afd3611 100644
+--- a/drivers/net/veth.c
++++ b/drivers/net/veth.c
+@@ -783,13 +783,22 @@ static void veth_xdp_get(struct xdp_buff *xdp)
+ static void veth_xdp_init_buff(struct xdp_buff *xdp,
+ 			       struct xdp_rxq_info *rxq, struct sk_buff *skb)
+ {
++	u32 headroom = skb_headroom(skb);
+ 	u32 frame_sz;
+ 
+ 	/* SKB "head" area always have tailroom for skb_shared_info */
+ 	frame_sz = skb_end_pointer(skb) - skb->head;
+ 	frame_sz += SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
++	/* A kmalloc'ed head gets the headroom and at most the size of a
++	 * page_pool copy, so that veth_xdp_copy_head() keeps it linear.
++	 */
++	if (!skb->head_frag) {
++		frame_sz = min_t(u32, frame_sz - headroom + XDP_PACKET_HEADROOM,
++				 PAGE_SIZE);
++		headroom = XDP_PACKET_HEADROOM;
++	}
+ 	xdp_init_buff(xdp, frame_sz, rxq);
+-	xdp_prepare_buff(xdp, skb->head, skb_headroom(skb),
++	xdp_prepare_buff(xdp, skb->data - headroom, headroom,
+ 			 skb_headlen(skb), true);
+ 
+ 	if (skb_shinfo(skb)->nr_frags) {
+@@ -806,9 +815,11 @@ static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
+ {
+ 	struct sk_buff *skb = *pskb;
+ 
+-	if (skb_shared(skb) || skb_head_is_locked(skb) ||
++	if (skb_shared(skb) || skb_cloned(skb) ||
+ 	    skb_is_nonlinear(skb) ||
+-	    skb_headroom(skb) < XDP_PACKET_HEADROOM) {
++	    skb_headroom(skb) < XDP_PACKET_HEADROOM ||
++	    (!skb->head_frag && skb_headlen(skb) >
++	     SKB_WITH_OVERHEAD(PAGE_SIZE - XDP_PACKET_HEADROOM))) {
+ 		if (skb_pp_cow_data(rq->page_pool, pskb, XDP_PACKET_HEADROOM))
+ 			goto drop;
+ 
+@@ -826,6 +837,31 @@ static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
+ 	return -ENOMEM;
+ }
+ 
++/* An xdp_frame holds a page reference on the head, so copy a kmalloc'ed
++ * head into the page_pool, together with the changes of the program and
++ * the headroom that it left. veth_xdp_init_buff() gave the program the
++ * room of a page, so the copy is linear.
++ */
++static int veth_xdp_copy_head(struct veth_rq *rq, struct xdp_buff *xdp,
++			      struct sk_buff **pskb)
++{
++	u32 headroom = xdp->data_meta - xdp->data_hard_start;
++	u32 metalen = xdp->data - xdp->data_meta;
++	struct sk_buff *skb = *pskb;
++
++	/* skb->data_len is 0, see veth_convert_skb_to_xdp_buff() */
++	skb->data = xdp->data_meta;
++	skb->len = xdp->data_end - xdp->data_meta;
++	skb_set_tail_pointer(skb, skb->len);
++	if (skb_pp_cow_data(rq->page_pool, pskb, headroom))
++		return -ENOMEM;
++
++	veth_xdp_init_buff(xdp, xdp->rxq, *pskb);
++	xdp->data += metalen;
++
++	return 0;
++}
++
+ static struct sk_buff *veth_xdp_rcv_skb(struct veth_rq *rq,
+ 					struct sk_buff *skb,
+ 					struct veth_xdp_tx_bq *bq,
+@@ -857,6 +893,12 @@ static struct sk_buff *veth_xdp_rcv_skb(struct veth_rq *rq,
+ 
+ 	act = bpf_prog_run_xdp(xdp_prog, xdp);
+ 
++	if ((act == XDP_TX || act == XDP_REDIRECT) && skb_head_is_locked(skb) &&
++	    veth_xdp_copy_head(rq, xdp, &skb)) {
++		trace_xdp_exception(rq->dev, xdp_prog, act);
++		goto drop;
++	}
++
+ 	switch (act) {
+ 	case XDP_PASS:
+ 		break;
+-- 
+2.56.0
+
+
+From b613fab5495b81a2e126776d6e89ff41658ead5e Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Wed, 9 Dec 2026 13:09:20 +0000
+Subject: [PATCH 3/3] selftests: net: test native XDP on veth with a kmalloc'ed
+ head
+
+Test that native XDP on veth copies a locally generated skb only for
+XDP_TX and XDP_REDIRECT.
+
+A program at TC egress of the sender pushes and pops 256 bytes with
+bpf_skb_adjust_room(). pskb_expand_head() then gives the skb a new
+kmalloc'ed head with at least XDP_PACKET_HEADROOM of headroom, so the
+head is the only reason for a copy. The copies are counted with the
+page_pool statistics of the receiving veth, which allocates from its
+page_pool only to copy. The cases check that:
+
+- without the push, XDP_PASS copies, so the statistics show copies;
+- with the push, XDP_PASS and XDP_DROP do not copy, and the packets
+  that XDP_PASS keeps reach a UDP socket unchanged;
+- with the push, XDP_TX and XDP_REDIRECT copy, and the frames that come
+  back to the sender carry the metadata, the changed payload byte and
+  the shorter length that the program set;
+- with the largest MTU for a program without frags support, a frame
+  that XDP_TX sends back with a pushed VLAN tag stays linear.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+ tools/testing/selftests/net/Makefile          |   1 +
+ .../selftests/net/veth_xdp_kmalloc_head.bpf.c | 215 ++++++++++++++++++
+ .../selftests/net/veth_xdp_kmalloc_head.py    | 196 ++++++++++++++++
+ 3 files changed, 412 insertions(+)
+ create mode 100644 tools/testing/selftests/net/veth_xdp_kmalloc_head.bpf.c
+ create mode 100755 tools/testing/selftests/net/veth_xdp_kmalloc_head.py
+
+diff --git a/tools/testing/selftests/net/Makefile b/tools/testing/selftests/net/Makefile
+index 5c9bec88f8cd..bf147a245b51 100644
+--- a/tools/testing/selftests/net/Makefile
++++ b/tools/testing/selftests/net/Makefile
+@@ -135,6 +135,7 @@ TEST_PROGS := \
+ 	udpgso_bench.sh \
+ 	unicast_extensions.sh \
+ 	veth.sh \
++	veth_xdp_kmalloc_head.py \
+ 	vlan_bridge_binding.sh \
+ 	vlan_hw_filter.sh \
+ 	vrf-xfrm-tests.sh \
+diff --git a/tools/testing/selftests/net/veth_xdp_kmalloc_head.bpf.c b/tools/testing/selftests/net/veth_xdp_kmalloc_head.bpf.c
+new file mode 100644
+index 000000000000..65e31d2125dc
+--- /dev/null
++++ b/tools/testing/selftests/net/veth_xdp_kmalloc_head.bpf.c
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <stdbool.h>
++#include <linux/bpf.h>
++#include <linux/if_ether.h>
++#include <linux/in.h>
++#include <linux/ip.h>
++#include <linux/pkt_cls.h>
++#include <linux/udp.h>
++#include <bpf/bpf_endian.h>
++#include <bpf/bpf_helpers.h>
++
++#define UDP_TEST_PORT 9999
++#define PUSH_LEN 256
++#define META_MARK 0x6b6d6864
++#define TRIM_LEN 4
++
++/* Mirror of struct vlan_hdr from include/linux/if_vlan.h, which is not
++ * part of the UAPI headers.
++ */
++struct vlan_hdr {
++	__be16 h_vlan_TCI;
++	__be16 h_vlan_encapsulated_proto;
++};
++
++/* Test packets seen by the XDP program on the receiving veth */
++__u32 seen;
++/* Test packets that came back to the sender with the changes of xdp_change() */
++__u32 changed;
++/* Test packets that came back to the sender in one piece, see xdp_vlan_tx() */
++__u32 linear;
++
++static __always_inline void *udp_payload(void *data, void *data_end)
++{
++	struct ethhdr *eth = data;
++	struct iphdr *iph = (void *)(eth + 1);
++	struct udphdr *udph = (void *)(iph + 1);
++
++	if ((void *)(udph + 1) > data_end)
++		return NULL;
++	if (eth->h_proto != bpf_htons(ETH_P_IP) ||
++	    iph->protocol != IPPROTO_UDP ||
++	    udph->dest != bpf_htons(UDP_TEST_PORT))
++		return NULL;
++
++	return udph + 1;
++}
++
++/* At TC egress of the sender. pskb_expand_head() gives the skb a new
++ * kmalloc'ed head with more than PUSH_LEN bytes of headroom, and the pop
++ * restores the packet.
++ */
++SEC("tc")
++int tc_push_pop(struct __sk_buff *skb)
++{
++	if (skb->protocol != bpf_htons(ETH_P_IP))
++		return TC_ACT_OK;
++
++	if (bpf_skb_adjust_room(skb, PUSH_LEN, BPF_ADJ_ROOM_MAC, 0) ||
++	    bpf_skb_adjust_room(skb, -PUSH_LEN, BPF_ADJ_ROOM_MAC, 0))
++		return TC_ACT_SHOT;
++
++	return TC_ACT_OK;
++}
++
++static __always_inline bool is_test_packet(struct xdp_md *ctx)
++{
++	void *data_end = (void *)(long)ctx->data_end;
++	void *data = (void *)(long)ctx->data;
++
++	if (!udp_payload(data, data_end))
++		return false;
++
++	seen++;
++	return true;
++}
++
++SEC("xdp")
++int xdp_pass(struct xdp_md *ctx)
++{
++	is_test_packet(ctx);
++	return XDP_PASS;
++}
++
++SEC("xdp")
++int xdp_drop(struct xdp_md *ctx)
++{
++	return is_test_packet(ctx) ? XDP_DROP : XDP_PASS;
++}
++
++/* Add metadata, change the first payload byte and trim the tail. */
++static __always_inline int xdp_change(struct xdp_md *ctx)
++{
++	void *data, *data_end;
++	__u32 *meta;
++	char *payload;
++
++	if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(*meta)) ||
++	    bpf_xdp_adjust_tail(ctx, -TRIM_LEN))
++		return -1;
++
++	data = (void *)(long)ctx->data;
++	data_end = (void *)(long)ctx->data_end;
++	meta = (void *)(long)ctx->data_meta;
++	if ((void *)(meta + 1) > data)
++		return -1;
++	payload = udp_payload(data, data_end);
++	if (!payload || (void *)(payload + 1) > data_end)
++		return -1;
++
++	*meta = META_MARK;
++	payload[0]++;
++	return 0;
++}
++
++SEC("xdp")
++int xdp_tx(struct xdp_md *ctx)
++{
++	if (!is_test_packet(ctx))
++		return XDP_PASS;
++
++	return xdp_change(ctx) ? XDP_ABORTED : XDP_TX;
++}
++
++/* Out of the receiving veth, back to the sender */
++SEC("xdp")
++int xdp_redirect(struct xdp_md *ctx)
++{
++	if (!is_test_packet(ctx))
++		return XDP_PASS;
++
++	return xdp_change(ctx) ? XDP_ABORTED :
++	       bpf_redirect(ctx->ingress_ifindex, 0);
++}
++
++/* On the sender. Count the frames that come back with the changes of
++ * xdp_change(). The payload of the test packets is all 'x'.
++ */
++SEC("xdp")
++int xdp_check(struct xdp_md *ctx)
++{
++	void *data_end = (void *)(long)ctx->data_end;
++	void *data = (void *)(long)ctx->data;
++	__u32 *meta = (void *)(long)ctx->data_meta;
++	struct iphdr *iph = data + sizeof(struct ethhdr);
++	char *payload;
++
++	payload = udp_payload(data, data_end);
++	if (!payload || (void *)(payload + 1) > data_end)
++		return XDP_PASS;
++
++	if ((void *)(meta + 1) <= data && *meta == META_MARK &&
++	    payload[0] == 'x' + 1 &&
++	    data_end - data == sizeof(struct ethhdr) +
++			       bpf_ntohs(iph->tot_len) - TRIM_LEN)
++		changed++;
++
++	return XDP_DROP;
++}
++
++/* Push a VLAN tag and send the frame back. A frame of the largest MTU
++ * grows by VLAN_HLEN, which veth still forwards.
++ */
++SEC("xdp")
++int xdp_vlan_tx(struct xdp_md *ctx)
++{
++	void *data, *data_end;
++	struct ethhdr *eth;
++
++	if (!is_test_packet(ctx))
++		return XDP_PASS;
++	if (bpf_xdp_adjust_head(ctx, -(int)sizeof(struct vlan_hdr)))
++		return XDP_ABORTED;
++
++	data = (void *)(long)ctx->data;
++	data_end = (void *)(long)ctx->data_end;
++	eth = data;
++	if ((void *)(eth + 1) + sizeof(struct vlan_hdr) > data_end)
++		return XDP_ABORTED;
++
++	/* The old EtherType becomes h_vlan_encapsulated_proto */
++	__builtin_memmove(eth, data + sizeof(struct vlan_hdr), 2 * ETH_ALEN);
++	eth->h_proto = bpf_htons(ETH_P_8021Q);
++	((struct vlan_hdr *)(eth + 1))->h_vlan_TCI = 0;
++	return XDP_TX;
++}
++
++/* On the sender. Count the frames of xdp_vlan_tx() that have all their
++ * bytes in the linear part.
++ */
++SEC("xdp")
++int xdp_vlan_check(struct xdp_md *ctx)
++{
++	void *data_end = (void *)(long)ctx->data_end;
++	void *data = (void *)(long)ctx->data;
++	struct ethhdr *eth = data;
++	struct vlan_hdr *vlan = (void *)(eth + 1);
++	struct iphdr *iph = (void *)(vlan + 1);
++	struct udphdr *udph = (void *)(iph + 1);
++
++	if ((void *)(udph + 1) > data_end)
++		return XDP_PASS;
++	if (eth->h_proto != bpf_htons(ETH_P_8021Q) ||
++	    vlan->h_vlan_encapsulated_proto != bpf_htons(ETH_P_IP) ||
++	    iph->protocol != IPPROTO_UDP ||
++	    udph->dest != bpf_htons(UDP_TEST_PORT))
++		return XDP_PASS;
++
++	if (data_end - data == sizeof(*eth) + sizeof(*vlan) +
++			       bpf_ntohs(iph->tot_len))
++		linear++;
++
++	return XDP_DROP;
++}
++
++char _license[] SEC("license") = "GPL";
+diff --git a/tools/testing/selftests/net/veth_xdp_kmalloc_head.py b/tools/testing/selftests/net/veth_xdp_kmalloc_head.py
+new file mode 100755
+index 000000000000..e96400a4bef7
+--- /dev/null
++++ b/tools/testing/selftests/net/veth_xdp_kmalloc_head.py
+@@ -0,0 +1,196 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0
++
++"""Test native XDP on veth with skbs that have a kmalloc'ed head.
++
++A locally generated skb has a kmalloc'ed head. tc_push_pop at TC egress
++of the sender also gives it the 256 bytes of headroom that XDP needs.
++Then only XDP_TX and XDP_REDIRECT copy it into the page_pool of the
++receiving veth. The copies are counted with the page_pool statistics of
++ethtool -S. A frame that the program makes longer stays linear in the
++copy.
++"""
++
++import socket
++from pathlib import Path
++
++from lib.py import ksft_run, ksft_exit, ksft_eq, ksft_gt, KsftSkipEx
++from lib.py import ksft_busy_wait, ksft_variants, KsftNamedVariant
++from lib.py import cmd, ip, tc, ethtool, bpftool, bpf_prog_map_ids
++from lib.py import NetNS, NetNSEnter
++
++BPF_OBJ = Path(__file__).parent / "veth_xdp_kmalloc_head.bpf.o"
++PORT = 9999  # UDP_TEST_PORT in veth_xdp_kmalloc_head.bpf.c
++PAYLOAD = b"x" * 64
++COUNT = 32
++IP_UDP_HDR_LEN = 28
++
++
++def _attach_xdp(dev, prog, ns):
++    """Attach program prog of BPF_OBJ to dev in native mode."""
++    ip(f"link set dev {dev} xdpdrv obj {BPF_OBJ} program {prog}", ns=ns)
++
++
++def _setup(send_ns, recv_ns, prog, push, check="xdp_check"):
++    """Create veth0 in send_ns and veth1 in recv_ns.
++
++    Attach prog to veth1 and check to veth0. check counts the test
++    packets that come back and drops them. If push is set, attach
++    tc_push_pop at TC egress of veth0.
++    """
++    for ns in (send_ns, recv_ns):
++        cmd("sysctl -qw net.ipv6.conf.default.disable_ipv6=1", ns=ns)
++    ip(f"link add veth0 netns {send_ns} type veth "
++       f"peer name veth1 netns {recv_ns}")
++    ip("addr add 192.0.2.1/24 dev veth0", ns=send_ns)
++    ip("addr add 192.0.2.2/24 dev veth1", ns=recv_ns)
++    mac = ip("link show dev veth1", json=True, ns=recv_ns)[0]["address"]
++    ip(f"neigh add 192.0.2.2 lladdr {mac} dev veth0 nud permanent",
++       ns=send_ns)
++    # Without it, veth1 asks for 192.0.2.1 to send an ICMP error, and
++    # the ARP reply, which has no headroom, is copied.
++    mac = ip("link show dev veth0", json=True, ns=send_ns)[0]["address"]
++    ip(f"neigh add 192.0.2.1 lladdr {mac} dev veth1 nud permanent",
++       ns=recv_ns)
++    _attach_xdp("veth0", check, send_ns)
++    _attach_xdp("veth1", prog, recv_ns)
++    if push:
++        tc("qdisc add dev veth0 clsact", ns=send_ns)
++        tc(f"filter add dev veth0 egress bpf direct-action obj {BPF_OBJ} "
++           "sec tc", ns=send_ns)
++    ip("link set dev veth0 up", ns=send_ns)
++    ip("link set dev veth1 up", ns=recv_ns)
++
++
++def _read_bss(dev, ns):
++    """Return the global variables of the XDP program on dev as a dict."""
++    link = ip(f"link show dev {dev}", json=True, ns=ns)[0]
++    prog_id = link["xdp"]["prog"]["id"]
++    map_id = next(map_id for name, map_id in bpf_prog_map_ids(prog_id).items()
++                  if name.endswith(".bss"))
++    dump = bpftool(f"map dump id {map_id}", json=True)[0]
++    return {name: val for var in dump["formatted"]["value"][".bss"]
++            for name, val in var.items()}
++
++
++def _pp_allocs(ns):
++    """Return the number of pages that veth1 took from its page_pool."""
++    stats = {}
++    for line in ethtool("-S veth1", ns=ns).stdout.splitlines():
++        name, _, val = line.strip().partition(": ")
++        stats[name] = val
++    if "rx_pp_alloc_slow" not in stats:
++        raise KsftSkipEx("no page_pool statistics (CONFIG_PAGE_POOL_STATS)")
++    return int(stats["rx_pp_alloc_fast"]) + int(stats["rx_pp_alloc_slow"])
++
++
++def _send(send_ns, payload=PAYLOAD):
++    """Send COUNT UDP packets from veth0 to veth1."""
++    with NetNSEnter(str(send_ns)), \
++         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
++        for _ in range(COUNT):
++            s.sendto(payload, ("192.0.2.2", PORT))
++
++
++def _run(prog, push, back=0):
++    """Send the test packets with prog on veth1.
++
++    Wait until XDP on veth1 has seen them and back of them have come back
++    to veth0 with the changes of the program. Return the page_pool
++    allocations of veth1.
++    """
++    with NetNS() as send_ns, NetNS() as recv_ns:
++        _setup(send_ns, recv_ns, prog, push)
++        _send(send_ns)
++        ksft_busy_wait(lambda: _read_bss("veth1", recv_ns)["seen"] == COUNT,
++                       deadline=5,
++                       comment="test packets did not reach XDP on veth1")
++        ksft_busy_wait(lambda: _read_bss("veth0", send_ns)["changed"] == back,
++                       deadline=5,
++                       comment="frames did not come back with the changes")
++        return _pp_allocs(recv_ns)
++
++
++def test_no_headroom() -> None:
++    """Without the push, XDP_PASS copies because of the headroom.
++
++    This shows that the page_pool statistics count the copies.
++    """
++    allocs = _run("xdp_pass", push=False)
++    ksft_gt(allocs, 0, "XDP_PASS did not copy an skb without headroom")
++
++
++@ksft_variants([
++    KsftNamedVariant("pass", "xdp_pass"),
++    KsftNamedVariant("drop", "xdp_drop"),
++])
++def test_no_copy(prog) -> None:
++    """XDP_PASS and XDP_DROP do not copy a kmalloc'ed head."""
++    allocs = _run(prog, push=True)
++    ksft_eq(allocs, 0, "the skb was copied")
++
++
++@ksft_variants([
++    KsftNamedVariant("tx", "xdp_tx"),
++    KsftNamedVariant("redirect", "xdp_redirect"),
++])
++def test_copy(prog) -> None:
++    """XDP_TX and XDP_REDIRECT copy a kmalloc'ed head.
++
++    The frames that come back to veth0 carry the metadata, the changed
++    byte and the length that the program set.
++    """
++    allocs = _run(prog, push=True, back=COUNT)
++    ksft_gt(allocs, 0, "the skb was not copied")
++
++
++def test_pass_delivers() -> None:
++    """Packets that XDP_PASS kept with a kmalloc'ed head reach a socket."""
++    with NetNS() as send_ns, NetNS() as recv_ns:
++        _setup(send_ns, recv_ns, "xdp_pass", push=True)
++        with NetNSEnter(str(recv_ns)), \
++             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
++            s.bind(("192.0.2.2", PORT))
++            s.settimeout(1)
++            _send(send_ns)
++            received = [s.recv(len(PAYLOAD) + 1) for _ in range(COUNT)]
++        allocs = _pp_allocs(recv_ns)
++
++    ksft_eq(received, [PAYLOAD] * COUNT)
++    ksft_eq(allocs, 0, "the skb was copied")
++
++
++def test_grow_linear() -> None:
++    """XDP_TX of a frame that the program makes longer stays linear.
++
++    With the largest MTU that veth allows for a program without frags
++    support, a frame fills the page of a page_pool copy. xdp_vlan_tx
++    pushes a VLAN tag, and the copy must still hold the whole frame in
++    its linear part.
++    """
++    with NetNS() as send_ns, NetNS() as recv_ns:
++        _setup(send_ns, recv_ns, "xdp_vlan_tx", push=True,
++               check="xdp_vlan_check")
++        devs = (("veth0", send_ns), ("veth1", recv_ns))
++        mtu = min(ip(f"-d link show dev {dev}", json=True, ns=ns)[0]["max_mtu"]
++                  for dev, ns in devs)
++        for dev, ns in devs:
++            ip(f"link set dev {dev} mtu {mtu}", ns=ns)
++        _send(send_ns, b"x" * (mtu - IP_UDP_HDR_LEN))
++        ksft_busy_wait(lambda: _read_bss("veth1", recv_ns)["seen"] == COUNT,
++                       deadline=5,
++                       comment="test packets did not reach XDP on veth1")
++        ksft_busy_wait(lambda: _read_bss("veth0", send_ns)["linear"] == COUNT,
++                       deadline=5,
++                       comment="frames did not come back linear")
++
++
++def main() -> None:
++    """Run the tests."""
++    ksft_run([test_no_headroom, test_no_copy, test_copy, test_pass_delivers,
++              test_grow_linear])
++    ksft_exit()
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.0
+

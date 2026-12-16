@@ -1,138 +1,86 @@
-# veth headroom benchmarks
+# Native XDP on veth with a kmalloc'ed head
 
 > [!TIP]
-> This branch has the benchmarks of the tx_extra_headroom v2 series. The benchmarks of v1 are on the
+> This branch measures the veth follow-up to the tx_extra_headroom series. The benchmarks of the tx_extra_headroom
+> series are on the [`main` branch](https://github.com/tgao-cf/tx-extra-headroom-bench/tree/main) (v2) and the
 > [`v1` branch](https://github.com/tgao-cf/tx-extra-headroom-bench/tree/v1).
 
-Two tables for the cover letter of the tx_extra_headroom v2 series (`tx-extra-headroom-v2.mbox`). The series adds a
-per-device headroom that only locally generated skbs get. The alternative is to raise `needed_headroom`, as
-[patch 4/4 of Jesper Dangaard Brouer's veth RFC](https://lore.kernel.org/all/169272716651.1975370.10514711233878278884.stgit@firesoul/)
-does for a veth with XDP.
+Native XDP on veth copies every locally generated skb into the page_pool before the program runs.
+`veth_convert_skb_to_xdp_buff()` copies when `skb_head_is_locked()` is true, and a locally generated skb has a
+kmalloc'ed head. The RFC in `veth-xdp-kmalloc-head-rfc-v1.mbox` copies a kmalloc'ed head only for XDP_TX and
+XDP_REDIRECT, after the program. This benchmark measures what XDP_PASS and XDP_DROP gain.
 
-| Measurement | Question | Results |
-|---|---|---|
-| Regression | What does `needed_headroom` 256 on veth cost forwarded and local traffic? | `results/2026-11-19-reg/` |
-| Gain | How much faster is local UDP into or out of a netns when no packet is copied or reallocated? | `results/2026-11-19-gain/` |
+The gain needs the tx_extra_headroom series (`txhr-v4.mbox`). Without it, a locally generated skb has less than
+`XDP_PACKET_HEADROOM` of headroom, and veth copies it for the headroom anyway.
 
-`results/table.txt` holds both tables of the run on 2026-11-19, and `results/tx-extra-headroom-v2.png` the chart.
-
-The host runs net-next d6816d9a93b6, with or without the series. The sender runs 6.18.55.
-
-Both nodes are tuned on every boot: performance governor, turbo off, energy-performance bias 0, idle states deeper
-than C1 off, and uncore frequency fixed at its maximum. The host also has `workqueue.power_efficient=0` on the kernel
-command line. The sender in this run does not, and it still sends 1.13 Mpps, about twice the forwarded rate. The
-BIOS owns ASPM, so it is not changed. C1 stays on: with only POLL, the idle SMT sibling of the test CPU spins and takes
-cycles from it.
-
-## Regression: needed_headroom 256
-
-### Setup
+## Setup
 
 ```
-sender ens1f1np1 --25G-- ens1f1np1 (mlx5, XDP_PASS)  host  vethB0 --veth-- vethB1 (XDP_PASS)  netns hrB
+netperf (host netns, CPU 2) -> vethB0 --veth-- vethB1 (native XDP) -> netserver (netns hrB, CPU 4)
 ```
 
-- Two variants, same kernel. Only `veth.ko` changes, both built out of tree from the same source:
-  - `stock`: `drivers/net/veth.c` of net-next d6816d9a93b6.
-  - `headroom256`: the same file after `git am` of Jesper's RFC 4/4, rebased (`jesper-veth-rfc-4of4.mbox`).
-- The XDP program on the host NIC and on vethB1 is `xdp_dummy` from the bpf selftests. It returns `XDP_PASS`.
-- The host NIC has one channel, with its IRQ on CPU 2. Clients run on CPU 2. Servers run in hrB on CPU 4.
-- IPv6 is off on vethB0 and in hrB, so no timer sends packets from another CPU.
+- One machine. Nothing goes on the wire.
+- One kernel: net-next b297340771f7 plus the 13 patches of tx_extra_headroom v4. When vethB1 has XDP, vethB0's
+  locally generated skbs get `XDP_PACKET_HEADROOM`.
+- Two `veth.ko`, built out of tree from the same tree and swapped in the same boot:
+  - `v4`: `drivers/net/veth.c` of the v4 tree. It copies a kmalloc'ed head before every program run.
+  - `series`: the same file after `git am` of the RFC. It does not copy for XDP_PASS and XDP_DROP.
+- A comparison of two kernels is not used. On the xl170, the code layout alone moved the rate of the same kernel by up
+  to 13% between builds (see the `main` branch).
+- Two programs on vethB1, in native mode:
+  - `pass`: `xdp_dummy` from the bpf selftests. It returns XDP_PASS, and netserver receives the datagrams.
+  - `drop`: `xdp_native.bpf.c` from the net selftests, in drop mode for port 9999.
+- netperf `UDP_STREAM` sends 64-byte and 1400-byte datagrams to port 9999. veth_xmit() schedules vethB1's NAPI on the
+  sending CPU, so netperf and the XDP program share CPU 2. The count runs check this with the `napi_poll` tracepoint.
+- The rate is the rx counter of vethB1 over 15 s, and for `drop` the tx counter of vethB0. turbostat reads Busy% and
+  the clock of CPUs 2 and 4 from APERF/MPERF over the same 15 s.
+- Each round runs both variants, in an order that alternates every round. 5 rounds.
 
-| Test | Path | Tool |
-|---|---|---|
-| forwarded UDP | sender -> NIC -> `ip_forward()` -> vethB0 -> vethB1 -> hrB, one UDP flow of 1400-byte payloads, no socket in hrB | `pktgen_sample03_burst_single_flow.sh`, burst 32 |
-| local TCP, netns to host | hrB socket -> vethB1 -> vethB0 -> host | iperf3 `-R`, one stream, 128 KB writes, MSS 1448, GSO on veth |
+## Results
 
-The script first runs each test once per variant with `bench.bt` attached. Then come 9 measured rounds without
-bpftrace, 15 s per test. Each round runs every test on both variants, and the variant order swaps every round. Both
-variants run in the same boot. **Head expanded** is the share of skbs that got `pskb_expand_head()`. For forwarded
-traffic, it is out of the skbs that `ip_forward()` got from the NIC. For local traffic, it is out of the skbs sent on
-vethB0 or vethB1, ACKs included.
+The run on 2026-12-16 used a CloudLab xl170: Xeon E5-2640 v4, 10 cores with SMT off, 2.4 GHz with turbo off.
+`table.py` makes the table (`results/table.txt`) from `results/2026-12-16/bench-results.tsv`. Each row is one program
+and one datagram size. The rates are the median of 5 rounds, with the lowest and the highest round in parentheses.
+The cycles per packet are those of CPU 2. CPU 2 runs netperf and the XDP program, and it is 100% busy in every run.
 
-## Gain: tx_extra_headroom
+| Test | Datagram | v4 kpps | series kpps | Change | v4 cycles/pkt | series cycles/pkt | Change |
+|---|---|---|---|---|---|---|---|
+| XDP_PASS | 64 B | 239 (238-241) | 257 (249-259) | +7.8% | 10,063 | 9,331 | -7.3% |
+| XDP_PASS | 1400 B | 226 (225-227) | 251 (244-257) | +11.2% | 10,632 | 9,558 | -10.1% |
+| XDP_DROP | 64 B | 412 (410-415) | 448 (436-451) | +8.6% | 5,820 | 5,358 | -7.9% |
+| XDP_DROP | 1400 B | 376 (361-378) | 427 (418-431) | +13.4% | 6,381 | 5,627 | -11.8% |
 
-### Setup
-
-The topology is the same. One kernel, `series`: net-next d6816d9a93b6 plus the 11 patches of
-`tx-extra-headroom-v2.mbox` and `xdp-tx-extra-headroom-switch.patch`. Each test runs with tx_extra_headroom `off` and
-`on` in the same boot:
-
-| Test | Path | `on` | `off` |
-|---|---|---|---|
-| plain | host socket -> vethB0 -> vethB1 -> hrB | nothing attached | the same: the control |
-| generic XDP_PASS | the same | `xdp_dummy` on vethB1 in generic mode | the same, with `xdp_tx_extra_headroom` 0: generic XDP copies the skb |
-| generic XDP_DROP | host socket -> vethB0 -> vethB1 | `xdp_native.bpf.c` from the net selftests, drop mode for the test port, on vethB1 in generic mode | the same, with `xdp_tx_extra_headroom` 0: generic XDP copies the skb |
-| push | host socket -> vethB0 -> vethB1 | `push.bpf.c` at tcx egress of vethB0 | `push.bpf.c` without the decl tag: the push reallocates the skb |
-| uplink push | hrB socket -> vethB1 -> vethB0 -> `ip_forward()` -> NIC -> sender | `push.bpf.c` at tcx egress of the host NIC, veth pair created with `VETH_INFO_TX_EXTRA_HEADROOM` 20 | the veth pair without the attribute: the push reallocates the skb |
-
-- Every test sends UDP from a socket with netperf `UDP_STREAM`, on CPU 2, with 1400-byte datagrams. The rate is the rx
-  counter of vethB1 over 15 s. The XDP_DROP test uses the tx counter of vethB0, and the uplink test the tx counter of
-  the host NIC.
-- `push.bpf.c` pushes 20 bytes after the MAC header of each UDP packet to port 9999, as `push_tagged` in the series'
-  selftest does, and declares them with the decl tag `tx_extra_headroom:20`. `-DNO_DECL_TAG` builds it without the tag.
-- `xdp-tx-extra-headroom-switch.patch` is for this benchmark only, not part of the series. It adds
-  `/sys/module/kernel/parameters/xdp_tx_extra_headroom`. With 0, XDP on a veth peer sets no tx_extra_headroom. The
-  value is read when XDP is attached, so the data path is the same code in both variants.
-- Both variants run the same kernel binary in the same boot. A comparison of two kernels is not used: on this machine
-  the code layout alone moved the rate of the same base kernel by up to 13% between boots (KASLR on, 298 kpps; KASLR off,
-  258 to 264 kpps), as much as the gain.
-- Rounds as in the regression. **Copied or reallocated** is the share of datagrams that generic XDP copied or the push
-  reallocated, from the `bench.bt` run.
+- The series removes 732 and 1,074 cycles per packet for XDP_PASS, and 462 and 754 for XDP_DROP, with 64-byte and
+  1400-byte datagrams. A larger datagram means a larger copy, so the gain grows with the size.
+- The count runs confirm the cause. With `v4`, `skb_pp_cow_data()` runs once for every packet on vethB1. With
+  `series`, it runs 8 times in a run of more than 1.5 million packets, for the setup packets. Every packet reaches
+  XDP with a kmalloc'ed head and 272 bytes of headroom, and vethB1's NAPI runs on CPU 2.
+- The lowest and highest rounds of the two variants do not overlap in any row.
+- The run was started with `ROUNDS=10` (the header line of `bench-results.tsv`) and stopped after round 5.
+- dmesg has no warnings (`results/2026-12-16/logs/dmesg-0913.txt`).
 
 ## Run
 
-On the host, as root, in tmux. The sender must accept ssh from the host user with `~/.ssh/id_ed25519`. Requirements:
-two x86 machines on one link, an mlx5 NIC on the host, Ubuntu 24.04 (the build uses its kernel config and packages).
-The defaults (host 10.0.1.1, sender 10.0.1.2, CPUs 2 and 4, rounds) are variables listed at the top of `bench.sh`.
+On the machine, as root, in tmux. Requirements: an x86 machine with Ubuntu 24.04 (the build uses its kernel config
+and packages).
 
 ```
-./bench.sh build    # clones net-next, builds both kernels, both veth.ko, bpftool and the BPF objects
-reboot              # into 7.4.0-rc2+, the base kernel
-O=$PWD/results/<date>-reg ./bench.sh run 2>&1 | tee run-reg.log
+./bench.sh build    # fetches net-next, applies v4, builds the kernel, both veth.ko, bpftool, turbostat, BPF objects
+reboot              # into the -txhr4 kernel, with workqueue.power_efficient=0 on the command line
+O=$PWD/results/<date> ./bench.sh run 2>&1 | tee run.log
 ```
 
-Then the gain table, after a reboot into 7.4.0-rc2-txhr+, the series kernel:
-
-```
-O=$PWD/results/<date>-gain ./bench.sh run 2>&1 | tee run-gain.log
-uv run --with matplotlib python3 table.py results/<date>-reg results/<date>-gain > results/table.txt
-```
-
-`bench.sh run` restores the NIC channel count, removes the XDP program and loads the in-tree veth when it exits. The
-tuning lasts until the next reboot. `workqueue.power_efficient=0` must be added to `GRUB_CMDLINE_LINUX_DEFAULT` by hand
-on both nodes.
+`bench.sh run` turns SMT off, turbo off, idle states deeper than C1 off (C1E included), sets the performance governor,
+energy-performance bias 0 and the uncore clock at its maximum, and stops irqbalance. The settings last until the next
+reboot. When it exits, it loads the in-tree veth again.
 
 ## Files
 
 | File | Content |
 |---|---|
-| `bench.sh` | `build`: both kernels, both `veth.ko`, bpftool, BPF objects. `run`: tuning, count runs, then the measured rounds |
-| `table.py` | Both tables and the chart from the two results directories |
-| `bench.bt` | bpftrace counters (x86 only: it reads the caller from the stack pointer) |
-| `push.bpf.c` | The tcx egress push with the decl tag, or without it (`-DNO_DECL_TAG`) |
-| `xdp-tx-extra-headroom-switch.patch` | Benchmark only: the switch for the XDP part of tx_extra_headroom |
-| `jesper-veth-rfc-4of4.mbox` | Jesper's RFC 4/4, rebased onto net-next |
-| `tx-extra-headroom-v2.mbox` | The series |
-| `results/<date>-*/` | `bench-results.tsv`, `logs/`, `env-*.txt`, `kernel.txt` |
-
-## Settings
-
-From `env-host-*.txt` and `env-sender.txt` in the results directories:
-
-| Item | Host | Sender |
-|---|---|---|
-| Kernel | 7.4.0-rc2+ (net-next d6816d9a93b6), 7.4.0-rc2-txhr+ (the same plus the series and the switch) | 6.18.55 |
-| Kernel config | Ubuntu 24.04 config, localmodconfig | Ubuntu mainline build |
-| Cmdline | `mitigations=off workqueue.power_efficient=0` | `mitigations=off` |
-| CPU | performance, turbo off, EPB 0, C1E/C3/C6 off, uncore 2.7 GHz | the same |
-| SMT, irqbalance | on, not running | on, not running |
-| NIC firmware | 14.18.2030 | the same |
-| NIC channels | 1, IRQ on CPU 2 | 20 (default) |
-| Rings, coalescing | 1024, adaptive rx/tx (driver default) | the same |
-| Pause frames | rx on, tx on (default) | the same |
-| Offloads | GRO on, LRO off, HW GRO off, rx-udp-gro-forwarding off, striding RQ off | the same |
-| RPS, ntuple | off, no rules | the same |
-| XDP | `xdp_dummy` on the NIC | none |
-| Sysctls | defaults (fq_codel, `netdev_max_backlog` 1000, cubic), `ip_forward` 1 | defaults |
-| MTU | 1500 | 1500 |
+| `bench.sh` | `build`: kernel, both `veth.ko`, bpftool, turbostat, BPF objects. `run`: tuning, count runs, then the rounds |
+| `bench.bt` | bpftrace counters on vethB1: skbs by head type and headroom, copies, the CPU of the NAPI |
+| `txhr-v4.mbox` | The tx_extra_headroom v4 series |
+| `veth-xdp-kmalloc-head-rfc-v1.mbox` | The RFC |
+| `table.py` | The results table from `bench-results.tsv` |
+| `results/<date>/` | `bench-results.tsv`, `run.log`, `logs/`, `env-*.txt`, `kernel.txt` (the tree: base, v4 and the RFC; the kernel binary has base and v4), `veth-series.diff` |

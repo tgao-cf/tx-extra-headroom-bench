@@ -1,0 +1,2572 @@
+From d3277142bf717b463242b7416f8ad4bc583aac8b Mon Sep 17 00:00:00 2001
+From: David Keogh <dkeogh@amazon.com>
+Date: Thu, 15 Oct 2026 23:53:30 +0000
+Subject: [PATCH net-next v4 01/13] net: add tx_extra_headroom and
+ netdev_get_alloc_headroom()
+
+Programs attached at TC egress commonly push additional headers onto a
+packet, for example to encapsulate it. When the packet does not carry
+enough headroom the BPF helpers reallocate the head, which costs an
+allocation and a copy per packet.
+
+Locally generated UDP, raw and AF_PACKET traffic is allocated with
+exactly LL_RESERVED_SPACE() of headroom, which only covers the
+link-layer header and the driver's needed_headroom.
+
+Add a tx_extra_headroom field to struct net_device for that purpose,
+together with netdev_get_alloc_headroom() and
+netdev_get_alloc_headroom_hlen(). These add the extra reservation to the
+header length before the HH_DATA_MOD alignment, so the alignment of the
+link-layer header does not change. netdev_get_alloc_needed_headroom()
+returns needed_headroom plus the extra reservation, for callers that do
+their own alignment.
+
+The new functions are intended only for sites that allocate new packets.
+LL_RESERVED_SPACE() keeps its current meaning and remains the threshold
+used when checking whether an existing packet must be expanded, so the
+extra reservation never forces a reallocation on its own: packets that
+already have enough room for the headers being pushed, such as TCP
+segments built with MAX_TCP_HEADER, are left alone.
+
+Keep the extra reservation separate from needed_headroom so that driver
+updates of their own requirement do not clobber it. Place the field in
+the padding that follows needed_headroom, which keeps it in the TX
+read-mostly cacheline group. The field is a byte in units of 4 bytes,
+and netdev_get_tx_extra_headroom() returns it in bytes.
+
+The field is not set anywhere yet. Later patches set it from TC egress
+programs and from a veth attribute.
+
+Also remove LL_RESERVED_SPACE_EXTRA(). It has had no user since
+commit 6d5431555de0 ("caif: remove CAIF NETWORK LAYER"). It could add
+the extra headroom, but it reads dev->hard_header_len itself. AF_PACKET
+must use the value that it read once, see commit 03390aa32e66 ("packet:
+use consistent hard_header_len in non-ring send paths").
+netdev_get_alloc_headroom_hlen() takes the header length as an argument
+instead.
+
+Signed-off-by: David Keogh <dkeogh@amazon.com>
+Co-developed-by: Tianyi Gao <tianyi@cloudflare.com>
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- Make tx_extra_headroom a byte in units of 4 bytes, and add
+  netdev_get_tx_extra_headroom() (Willem).
+
+v2:
+- Turn LL_ALLOC_SPACE() and LL_ALLOC_SPACE_EX() into the static inline
+  functions netdev_get_alloc_headroom() and
+  netdev_get_alloc_headroom_hlen(), and rename
+  netdev_tx_alloc_headroom() to netdev_get_alloc_needed_headroom()
+  (Willem).
+- Move the netdevices.rst section here from v1 3/8, without the IFLA
+  part.
+---
+ .../networking/net_cachelines/net_device.rst  |  1 +
+ Documentation/networking/netdevices.rst       | 13 ++++++
+ include/linux/netdevice.h                     | 41 +++++++++++++++++--
+ net/core/dev.c                                |  1 +
+ 4 files changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/networking/net_cachelines/net_device.rst b/Documentation/networking/net_cachelines/net_device.rst
+index 7620d3fcb8dc..1a56a79ebda8 100644
+--- a/Documentation/networking/net_cachelines/net_device.rst
++++ b/Documentation/networking/net_cachelines/net_device.rst
+@@ -35,6 +35,7 @@ unsigned_short                      gflags
+ unsigned_short                      hard_header_len             read_mostly         read_mostly         ip6_xmit(tx);gro_list_prepare(rx)
+ unsigned_int                        mtu                         read_mostly                             ip_finish_output2
+ unsigned_short                      needed_headroom             read_mostly                             LL_RESERVED_SPACE/ip_finish_output2
++unsigned_char                       tx_extra_headroom           read_mostly                             netdev_get_alloc_headroom/__ip_append_data
+ unsigned_short                      needed_tailroom
+ netdev_features_t                   features                    read_mostly         read_mostly         HARD_TX_LOCK,netif_skb_features,sk_setup_caps(tx);netif_elide_gro(rx)
+ netdev_features_t                   hw_features
+diff --git a/Documentation/networking/netdevices.rst b/Documentation/networking/netdevices.rst
+index 6a87f09e7015..f593b242da9c 100644
+--- a/Documentation/networking/netdevices.rst
++++ b/Documentation/networking/netdevices.rst
+@@ -441,6 +441,19 @@ from a notifier.
+ 
+ Drivers **must not** generate nested notifications of the ops-locked types.
+ 
++TX headroom reservation
++=======================
++
++``tx_extra_headroom`` is extra headroom for locally generated packets. The
++stack adds it when it allocates such a packet for the device, so that
++headers pushed later, for example at TC egress, fit without a
++reallocation. It is at most 512 bytes.
++
++Unlike ``needed_headroom``, it is not a driver requirement and stacked
++devices do not inherit it. It is not part of ``LL_RESERVED_SPACE()``, so a
++packet that reaches the device with less headroom, such as a forwarded
++packet, is not reallocated because of it.
++
+ NETDEV_INTERNAL symbol namespace
+ ================================
+ 
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index 694b6d29f680..084fb1d28259 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -311,9 +311,6 @@ struct hh_cache {
+ 	  & ~(HH_DATA_MOD - 1)) + HH_DATA_MOD)
+ #define LL_RESERVED_SPACE(dev) \
+ 	LL_RESERVED_SPACE_EX(dev, (dev)->hard_header_len)
+-#define LL_RESERVED_SPACE_EXTRA(dev,extra) \
+-	((((dev)->hard_header_len + READ_ONCE((dev)->needed_headroom) + (extra)) \
+-	  & ~(HH_DATA_MOD - 1)) + HH_DATA_MOD)
+ 
+ struct header_ops {
+ 	int	(*create) (struct sk_buff *skb, struct net_device *dev,
+@@ -1934,6 +1931,9 @@ enum netdev_reg_state {
+  *
+  *	@needed_headroom: Extra headroom the hardware may need, but not in all
+  *			  cases can this be guaranteed
++ *	@tx_extra_headroom: Extra headroom for locally generated packets, for
++ *			    headers pushed after the allocation, in units
++ *			    of 4 bytes
+  *	@needed_tailroom: Extra tailroom the hardware may need, but not in all
+  *			  cases can this be guaranteed. Some cases also use
+  *			  LL_MAX_HEADER instead to allocate the skb
+@@ -2196,6 +2196,8 @@ struct net_device {
+ 	 */
+ 	unsigned int		mtu;
+ 	unsigned short		needed_headroom;
++#define NETDEV_TX_EXTRA_HEADROOM_MAX	512
++	unsigned char		tx_extra_headroom;
+ 	struct netdev_tc_txq	tc_to_txq[TC_MAX_QUEUE];
+ #ifdef CONFIG_XPS
+ 	struct xps_dev_maps __rcu *xps_maps[XPS_MAPS_MAX];
+@@ -2778,6 +2780,39 @@ struct netdev_queue *netdev_core_pick_tx(struct net_device *dev,
+ 					 struct sk_buff *skb,
+ 					 struct net_device *sb_dev);
+ 
++static inline unsigned int
++netdev_get_tx_extra_headroom(const struct net_device *dev)
++{
++	return READ_ONCE(dev->tx_extra_headroom) * 4;
++}
++
++/* Headroom to reserve when allocating a locally generated packet for dev.
++ * Code that checks the headroom of an existing packet keeps using
++ * LL_RESERVED_SPACE(), so tx_extra_headroom never forces a reallocation.
++ */
++static inline unsigned int
++netdev_get_alloc_headroom_hlen(const struct net_device *dev, unsigned int hlen)
++{
++	return LL_RESERVED_SPACE_EX(dev,
++				    hlen + netdev_get_tx_extra_headroom(dev));
++}
++
++static inline unsigned int
++netdev_get_alloc_headroom(const struct net_device *dev)
++{
++	return netdev_get_alloc_headroom_hlen(dev, dev->hard_header_len);
++}
++
++/* Same as netdev_get_alloc_headroom() without hard_header_len and alignment,
++ * for callers that size the headroom themselves.
++ */
++static inline unsigned int
++netdev_get_alloc_needed_headroom(const struct net_device *dev)
++{
++	return READ_ONCE(dev->needed_headroom) +
++	       netdev_get_tx_extra_headroom(dev);
++}
++
+ /* returns the headroom that the master device needs to take in account
+  * when forwarding to this dev
+  */
+diff --git a/net/core/dev.c b/net/core/dev.c
+index b7757f91fdf9..d44e7a24c1ac 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -13724,6 +13724,7 @@ static void __init net_dev_struct_check(void)
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, num_tc);
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, mtu);
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, needed_headroom);
++	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, tx_extra_headroom);
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, tc_to_txq);
+ #ifdef CONFIG_XPS
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, xps_maps);
+-- 
+2.56.0
+
+From 09fe7ed045866211a272bc3cd028e5b77ece90ed Mon Sep 17 00:00:00 2001
+From: David Keogh <dkeogh@amazon.com>
+Date: Wed, 11 Nov 2026 23:19:37 +0000
+Subject: [PATCH net-next v4 02/13] net: reserve extra TX headroom for local
+ egress
+
+Use netdev_get_alloc_headroom() and netdev_get_alloc_headroom_hlen()
+instead of LL_RESERVED_SPACE() and LL_RESERVED_SPACE_EX() where the
+stack allocates packets on behalf of a local sender and sizes them for
+the output device:
+
+ - __ip_append_data() and __ip6_append_data(), covering UDP, ICMP,
+   ping and raw sockets without IP_HDRINCL;
+ - raw_send_hdrinc() and rawv6_send_hdrinc();
+ - the three AF_PACKET transmit paths;
+ - AF_XDP copy mode, which open-codes its own calculation from
+   needed_headroom and now uses netdev_get_alloc_needed_headroom().
+
+These are the main paths where a packet's headroom is decided by the
+device's advertised requirement and nothing else. Adding the extra
+reservation here means such packets reach the TC egress hook with room
+for additional headers already in place.
+
+AF_XDP and AF_PACKET with PACKET_QDISC_BYPASS skip TC egress, so they
+do not use the headroom of tcx programs. They reserve it anyway, so that
+the reservation depends only on the device. needed_headroom does the
+same, for example when a bridge sets the largest value of its ports on
+every port. This wastes up to 512 bytes per packet on these paths.
+
+Paths that check an existing packet against LL_RESERVED_SPACE() and
+expand it on demand, such as ip_finish_output2() and the tunnel
+transmit functions, are deliberately left alone. Using the larger value
+there would force a reallocation of every packet that lacks the full
+extra reservation, including TCP segments that already have enough
+room for the headers an egress program actually pushes.
+
+ip_do_fragment() and ip6_fragment() are also left alone. They use the
+same value to check the headroom of existing fragments and to size new
+ones. A larger value would send more packets to the slow path, which
+copies them. A local sender's fragments normally come from
+__ip_append_data() or __ip6_append_data().
+
+Signed-off-by: David Keogh <dkeogh@amazon.com>
+Co-developed-by: Tianyi Gao <tianyi@cloudflare.com>
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- Explain why AF_XDP and AF_PACKET with PACKET_QDISC_BYPASS still
+  reserve the extra headroom.
+
+v3:
+- Document which packets get tx_extra_headroom (Sashiko).
+
+v2:
+- Follow the renames in patch 1 (Willem).
+---
+ Documentation/networking/netdevices.rst | 4 ++++
+ net/ipv4/ip_output.c                    | 2 +-
+ net/ipv4/raw.c                          | 2 +-
+ net/ipv6/ip6_output.c                   | 2 +-
+ net/ipv6/raw.c                          | 2 +-
+ net/packet/af_packet.c                  | 7 ++++---
+ net/xdp/xsk.c                           | 6 ++++--
+ 7 files changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/Documentation/networking/netdevices.rst b/Documentation/networking/netdevices.rst
+index f593b242da9c..d728d26076c6 100644
+--- a/Documentation/networking/netdevices.rst
++++ b/Documentation/networking/netdevices.rst
+@@ -454,6 +454,10 @@ devices do not inherit it. It is not part of ``LL_RESERVED_SPACE()``, so a
+ packet that reaches the device with less headroom, such as a forwarded
+ packet, is not reallocated because of it.
+ 
++Packets built by ``__ip_append_data()`` or ``__ip6_append_data()``, raw
++packets with ``IP_HDRINCL``, AF_PACKET and AF_XDP copy-mode packets reserve
++``tx_extra_headroom``.
++
+ NETDEV_INTERNAL symbol namespace
+ ================================
+ 
+diff --git a/net/ipv4/ip_output.c b/net/ipv4/ip_output.c
+index 5d6f5f5fc0ed..dedea01c6adc 100644
+--- a/net/ipv4/ip_output.c
++++ b/net/ipv4/ip_output.c
+@@ -988,7 +988,7 @@ static int __ip_append_data(struct sock *sk,
+ 	mtu = cork->gso_size ? IP_MAX_MTU : cork->fragsize;
+ 	paged = !!cork->gso_size;
+ 
+-	hh_len = LL_RESERVED_SPACE(rt->dst.dev);
++	hh_len = netdev_get_alloc_headroom(rt->dst.dev);
+ 
+ 	fragheaderlen = sizeof(struct iphdr) + (opt ? opt->optlen : 0);
+ 	maxfraglen = ((mtu - fragheaderlen) & ~7) + fragheaderlen;
+diff --git a/net/ipv4/raw.c b/net/ipv4/raw.c
+index f33a9dfc5309..85e2178f36d6 100644
+--- a/net/ipv4/raw.c
++++ b/net/ipv4/raw.c
+@@ -356,7 +356,7 @@ static int raw_send_hdrinc(struct sock *sk, struct flowi4 *fl4,
+ 	if (flags&MSG_PROBE)
+ 		goto out;
+ 
+-	hlen = LL_RESERVED_SPACE(rt->dst.dev);
++	hlen = netdev_get_alloc_headroom(rt->dst.dev);
+ 	tlen = rt->dst.dev->needed_tailroom;
+ 	skb = sock_alloc_send_skb(sk,
+ 				  length + hlen + tlen + 15,
+diff --git a/net/ipv6/ip6_output.c b/net/ipv6/ip6_output.c
+index 7c21fe21e63f..f78e3ac6c730 100644
+--- a/net/ipv6/ip6_output.c
++++ b/net/ipv6/ip6_output.c
+@@ -1493,7 +1493,7 @@ static int __ip6_append_data(struct sock *sk,
+ 	mtu = cork->gso_size ? IP6_MAX_MTU : cork->fragsize;
+ 	orig_mtu = mtu;
+ 
+-	hh_len = LL_RESERVED_SPACE(rt->dst.dev);
++	hh_len = netdev_get_alloc_headroom(rt->dst.dev);
+ 
+ 	fragheaderlen = sizeof(struct ipv6hdr) + rt->rt6i_nfheader_len +
+ 			(opt ? opt->opt_nflen : 0);
+diff --git a/net/ipv6/raw.c b/net/ipv6/raw.c
+index 00d832c7cdae..00cf7475462e 100644
+--- a/net/ipv6/raw.c
++++ b/net/ipv6/raw.c
+@@ -602,7 +602,7 @@ static int rawv6_send_hdrinc(struct sock *sk, struct msghdr *msg, int length,
+ 	struct sk_buff *skb;
+ 	int err;
+ 	struct rt6_info *rt = dst_rt6_info(*dstp);
+-	int hlen = LL_RESERVED_SPACE(rt->dst.dev);
++	int hlen = netdev_get_alloc_headroom(rt->dst.dev);
+ 	int tlen = rt->dst.dev->needed_tailroom;
+ 
+ 	if (length > rt->dst.dev->mtu) {
+diff --git a/net/packet/af_packet.c b/net/packet/af_packet.c
+index 037b4e55ca3d..30e07ce73cba 100644
+--- a/net/packet/af_packet.c
++++ b/net/packet/af_packet.c
+@@ -2052,7 +2052,8 @@ static int packet_sendmsg_spkt(struct socket *sock, struct msghdr *msg,
+ 		goto out_unlock;
+ 
+ 	if (!skb) {
+-		size_t reserved = LL_RESERVED_SPACE_EX(dev, hard_header_len);
++		size_t reserved =
++			netdev_get_alloc_headroom_hlen(dev, hard_header_len);
+ 		int tlen = dev->needed_tailroom;
+ 		unsigned int hhlen = dev->header_ops ? hard_header_len : 0;
+ 
+@@ -2880,7 +2881,7 @@ static int tpacket_snd(struct packet_sock *po, struct msghdr *msg)
+ 			goto tpacket_error;
+ 
+ 		status = TP_STATUS_SEND_REQUEST;
+-		hlen = LL_RESERVED_SPACE_EX(dev, hard_header_len);
++		hlen = netdev_get_alloc_headroom_hlen(dev, hard_header_len);
+ 		tlen = dev->needed_tailroom;
+ 		if (vnet_hdr_sz) {
+ 			data += vnet_hdr_sz;
+@@ -3107,7 +3108,7 @@ static int packet_snd(struct socket *sock, struct msghdr *msg, size_t len)
+ 		goto out_unlock;
+ 
+ 	err = -ENOBUFS;
+-	hlen = LL_RESERVED_SPACE_EX(dev, hard_header_len);
++	hlen = netdev_get_alloc_headroom_hlen(dev, hard_header_len);
+ 	tlen = dev->needed_tailroom;
+ 	linear = __virtio16_to_cpu(vio_le(), vnet_hdr.hdr_len);
+ 	linear = max(linear, min_t(int, len, hard_header_len));
+diff --git a/net/xdp/xsk.c b/net/xdp/xsk.c
+index 48a835e53518..c01cc1ab89a7 100644
+--- a/net/xdp/xsk.c
++++ b/net/xdp/xsk.c
+@@ -1033,7 +1033,8 @@ static struct sk_buff *xsk_build_skb_zerocopy(struct xdp_sock *xs,
+ 	buffer = xsk_buff_raw_get_data(pool, addr);
+ 
+ 	if (!skb) {
+-		hr = max(NET_SKB_PAD, L1_CACHE_ALIGN(xs->dev->needed_headroom));
++		hr = netdev_get_alloc_needed_headroom(xs->dev);
++		hr = max(NET_SKB_PAD, L1_CACHE_ALIGN(hr));
+ 
+ 		skb = sock_alloc_send_skb(&xs->sk, hr, 1, &err);
+ 		if (unlikely(!skb))
+@@ -1116,7 +1117,8 @@ static struct sk_buff *xsk_build_skb(struct xdp_sock *xs,
+ 		len = desc->len;
+ 
+ 		if (!skb) {
+-			hr = max(NET_SKB_PAD, L1_CACHE_ALIGN(dev->needed_headroom));
++			hr = netdev_get_alloc_needed_headroom(dev);
++			hr = max(NET_SKB_PAD, L1_CACHE_ALIGN(hr));
+ 			tr = dev->needed_tailroom;
+ 			skb = sock_alloc_send_skb(&xs->sk, hr + len + tr, 1, &err);
+ 			if (unlikely(!skb))
+-- 
+2.56.0
+
+From 5479a891cd715c147233b9013d84ddadf06f4fc5 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Mon, 23 Nov 2026 10:39:46 +0000
+Subject: [PATCH net-next v4 03/13] net: set xdp_headroom of the peer on XDP
+ attach
+
+XDP needs XDP_PACKET_HEADROOM (256 bytes), but locally generated packets
+only get needed_headroom. XDP on the peer of a veth or netkit device
+then copies every packet. Generic XDP copies it in
+netif_skb_check_for_xdp(), and native XDP on veth in
+veth_convert_skb_to_xdp_buff().
+
+XDP_PACKET_HEADROOM alone already brings packets close to a kmalloc
+size limit. On arm64, an IPv4 UDP packet with 1414 bytes of payload or
+more already moves from kmalloc-2048 to kmalloc-4096. Adding all of
+XDP_PACKET_HEADROOM on top of a needed_headroom of 64 moves this limit
+down to 1350 bytes. So the XDP part gets its own field, and only the
+part that needed_headroom does not cover is reserved, at most 512 bytes
+together with tx_extra_headroom. Raising needed_headroom instead can
+regress other paths.
+
+Jesper Dangaard Brouer suggested 192 bytes of headroom for generic XDP
+and veth [1]. With 192 bytes, every IPv4 UDP payload up to 1472 bytes
+stays in kmalloc-2048. That is a separate change, so this patch keeps
+XDP_PACKET_HEADROOM.
+
+Add xdp_headroom to struct net_device, next to tx_extra_headroom and in
+the same units. Set it to XDP_PACKET_HEADROOM while the peer has an XDP
+program, also on bond ports through netif_xdp_propagate().
+dev_xdp_uninstall() does not reset it, as the peer device is soon
+unregistered together with it. netdev_get_tx_extra_headroom() now
+returns tx_extra_headroom plus the XDP part.
+
+needed_headroom can change after the XDP program is attached, when a
+bridge or openvswitch calls netdev_set_rx_headroom() on the peer.
+openvswitch does it under ovs_mutex, without RTNL. There are three ways
+to follow such a change:
+
+- Recalculate the XDP part in netdev_set_rx_headroom(). This races with
+  XDP attach and detach, and can leave the XDP part at 0 while XDP is
+  attached.
+- Compute it only on XDP attach and detach. This misses later changes.
+- Compute it at each allocation. This patch does that, because it
+  needs no update.
+
+This removes the copy for generic XDP, unless the skb is cloned or
+nonlinear. Native XDP on veth still copies, because a locally generated
+packet has a kmalloc head, not a page fragment. There the XDP part only
+makes the head larger, and skb_pp_cow_data() frees this head right
+after the copy. The XDP part is set in native mode too, so that a
+follow-up veth patch can remove the copy for XDP_PASS and XDP_DROP
+without a change in the core. Slawomir Stepien and Maciej
+Fijalkowski's generic skb XDP handling for veth RFC [2] would also
+remove this copy.
+
+[1] https://lore.kernel.org/all/afe441ca-d616-4132-ae68-95d3ae5e111f@kernel.org/
+[2] https://lore.kernel.org/all/20261110101941.1059662-1-sst@poczta.fm/
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- Keep the XDP part in its own field and compute it at each allocation,
+  instead of recalculating tx_extra_headroom (Willem).
+
+v3:
+- Mention in the commit message and the documentation that native XDP
+  on veth still copies locally generated packets (Sashiko).
+
+v2:
+- New patch, replaces IFLA_TX_EXTRA_HEADROOM for XDP on the peer
+  (Stephen).
+---
+ .../networking/net_cachelines/net_device.rst  |  1 +
+ Documentation/networking/netdevices.rst       | 11 +++++++++++
+ include/linux/netdevice.h                     | 10 +++++++++-
+ net/core/dev.c                                | 19 +++++++++++++++++++
+ 4 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/networking/net_cachelines/net_device.rst b/Documentation/networking/net_cachelines/net_device.rst
+index 1a56a79ebda8..32045ab8b7a5 100644
+--- a/Documentation/networking/net_cachelines/net_device.rst
++++ b/Documentation/networking/net_cachelines/net_device.rst
+@@ -36,6 +36,7 @@ unsigned_short                      hard_header_len             read_mostly
+ unsigned_int                        mtu                         read_mostly                             ip_finish_output2
+ unsigned_short                      needed_headroom             read_mostly                             LL_RESERVED_SPACE/ip_finish_output2
+ unsigned_char                       tx_extra_headroom           read_mostly                             netdev_get_alloc_headroom/__ip_append_data
++unsigned_char                       xdp_headroom                read_mostly                             netdev_get_alloc_headroom/__ip_append_data
+ unsigned_short                      needed_tailroom
+ netdev_features_t                   features                    read_mostly         read_mostly         HARD_TX_LOCK,netif_skb_features,sk_setup_caps(tx);netif_elide_gro(rx)
+ netdev_features_t                   hw_features
+diff --git a/Documentation/networking/netdevices.rst b/Documentation/networking/netdevices.rst
+index d728d26076c6..ce4212812822 100644
+--- a/Documentation/networking/netdevices.rst
++++ b/Documentation/networking/netdevices.rst
+@@ -458,6 +458,17 @@ Packets built by ``__ip_append_data()`` or ``__ip6_append_data()``, raw
+ packets with ``IP_HDRINCL``, AF_PACKET and AF_XDP copy-mode packets reserve
+ ``tx_extra_headroom``.
+ 
++When the peer of a veth or netkit device has an XDP program, these
++packets also reserve the part of ``XDP_PACKET_HEADROOM`` (256 bytes) that
++``needed_headroom`` does not cover. The kernel sets ``xdp_headroom`` of the
++device to ``XDP_PACKET_HEADROOM`` when an XDP program is attached to the
++peer, and to 0 when it is detached. Stacked devices do not inherit
++``xdp_headroom`` either. This part is computed at each allocation, so
++after a bridge or openvswitch changes ``needed_headroom``, the next
++allocation uses the new value. Together with ``tx_extra_headroom``, this
++part is at most 512 bytes. Native XDP on veth still copies locally
++generated packets, because their head is not a page fragment.
++
+ NETDEV_INTERNAL symbol namespace
+ ================================
+ 
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index 084fb1d28259..8669b01e38d6 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -1934,6 +1934,7 @@ enum netdev_reg_state {
+  *	@tx_extra_headroom: Extra headroom for locally generated packets, for
+  *			    headers pushed after the allocation, in units
+  *			    of 4 bytes
++ *	@xdp_headroom: Headroom that XDP on the peer needs, in units of 4 bytes
+  *	@needed_tailroom: Extra tailroom the hardware may need, but not in all
+  *			  cases can this be guaranteed. Some cases also use
+  *			  LL_MAX_HEADER instead to allocate the skb
+@@ -2198,6 +2199,7 @@ struct net_device {
+ 	unsigned short		needed_headroom;
+ #define NETDEV_TX_EXTRA_HEADROOM_MAX	512
+ 	unsigned char		tx_extra_headroom;
++	unsigned char		xdp_headroom;
+ 	struct netdev_tc_txq	tc_to_txq[TC_MAX_QUEUE];
+ #ifdef CONFIG_XPS
+ 	struct xps_dev_maps __rcu *xps_maps[XPS_MAPS_MAX];
+@@ -2783,7 +2785,13 @@ struct netdev_queue *netdev_core_pick_tx(struct net_device *dev,
+ static inline unsigned int
+ netdev_get_tx_extra_headroom(const struct net_device *dev)
+ {
+-	return READ_ONCE(dev->tx_extra_headroom) * 4;
++	unsigned int needed_headroom = READ_ONCE(dev->needed_headroom);
++	unsigned int xdp_headroom = READ_ONCE(dev->xdp_headroom) * 4;
++	unsigned int headroom = READ_ONCE(dev->tx_extra_headroom) * 4;
++
++	if (needed_headroom < xdp_headroom)
++		headroom += xdp_headroom - needed_headroom;
++	return min(headroom, NETDEV_TX_EXTRA_HEADROOM_MAX);
+ }
+ 
+ /* Headroom to reserve when allocating a locally generated packet for dev.
+diff --git a/net/core/dev.c b/net/core/dev.c
+index d44e7a24c1ac..d984d8abb9a2 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -10638,6 +10638,21 @@ static void dev_xdp_set_prog(struct net_device *dev, enum bpf_xdp_mode mode,
+ 	dev->xdp_state[mode].prog = prog;
+ }
+ 
++static void dev_xdp_set_peer_headroom(struct net_device *dev)
++{
++	struct net_device *peer;
++
++	if (!dev->netdev_ops->ndo_get_peer_dev)
++		return;
++
++	rcu_read_lock();
++	peer = dev->netdev_ops->ndo_get_peer_dev(dev);
++	if (peer)
++		WRITE_ONCE(peer->xdp_headroom, dev_xdp_prog_count(dev) ?
++			   XDP_PACKET_HEADROOM / 4 : 0);
++	rcu_read_unlock();
++}
++
+ int netif_xdp_propagate(struct net_device *dev, struct netdev_bpf *bpf)
+ {
+ 	struct bpf_prog *old_prog;
+@@ -10692,6 +10707,7 @@ int netif_xdp_propagate(struct net_device *dev, struct netdev_bpf *bpf)
+ 	if (old_prog)
+ 		bpf_prog_put(old_prog);
+ 
++	dev_xdp_set_peer_headroom(dev);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(netif_xdp_propagate);
+@@ -10919,6 +10935,7 @@ static int dev_xdp_attach(struct net_device *dev, struct netlink_ext_ack *extack
+ 	if (cur_prog)
+ 		bpf_prog_put(cur_prog);
+ 
++	dev_xdp_set_peer_headroom(dev);
+ 	return 0;
+ }
+ 
+@@ -10945,6 +10962,7 @@ static int dev_xdp_detach_link(struct net_device *dev,
+ 	bpf_op = dev_xdp_bpf_op(dev, mode);
+ 	WARN_ON(dev_xdp_install(dev, mode, bpf_op, NULL, 0, NULL));
+ 	dev_xdp_set_link(dev, mode, NULL);
++	dev_xdp_set_peer_headroom(dev);
+ 	return 0;
+ }
+ 
+@@ -13725,6 +13743,7 @@ static void __init net_dev_struct_check(void)
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, mtu);
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, needed_headroom);
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, tx_extra_headroom);
++	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, xdp_headroom);
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, tc_to_txq);
+ #ifdef CONFIG_XPS
+ 	CACHELINE_ASSERT_GROUP_MEMBER(struct net_device, net_device_read_tx, xps_maps);
+-- 
+2.56.0
+
+From 84e158f712dba8efe10ae24add474656008841ce Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Tue, 27 Oct 2026 02:32:31 +0000
+Subject: [PATCH net-next v4 04/13] selftests: net: add an option to send a
+ frame in xdp_helper
+
+xdp_helper only binds an XDP socket and waits. Tests in selftests/net
+have no way to send a frame through the AF_XDP TX path.
+
+Add a -t option that takes one Ethernet frame in hex. With -t, the
+helper also creates a TX ring, sends the frame and exits. It returns 1
+if sendto() fails. Without -t, nothing changes.
+
+Parse the options with getopt(). They still follow ifindex and
+queue_id, so the callers in drivers/net do not change.
+
+The test passes the whole frame in hex, so xdp_helper does not need to
+know about IP or UDP.
+
+-t binds the socket in copy mode. Copy mode sends the frame within
+sendto(), so the helper can exit right after it. In zerocopy mode,
+sendto() only wakes up the driver, which may send the frame after the
+helper has exited and closed the socket. Also, the extra headroom is
+added when copy mode allocates an skb for the frame in xsk_build_skb().
+
+send_frame() follows tools/testing/selftests/net/lib/xsk/xsk.c and
+tools/testing/selftests/bpf/prog_tests/xdp_metadata.c. XDP_PGOFF_TX_RING
+(0x80000000) does not fit in a 32-bit off_t. xsk.c also passes it to
+mmap() without _FILE_OFFSET_BITS, so xdp_helper does not define it
+either.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- Parse the options with getopt() (Willem).
+
+v3:
+- Bind in copy mode with -t (Sashiko).
+
+v2:
+- Exit after sendto() and do not wait for the TX completion, as
+  xdp_metadata.c does.
+- Drop the _FILE_OFFSET_BITS define, as xsk.c does.
+---
+ tools/testing/selftests/net/lib/xdp_helper.c | 102 +++++++++++++++++--
+ 1 file changed, 93 insertions(+), 9 deletions(-)
+
+diff --git a/tools/testing/selftests/net/lib/xdp_helper.c b/tools/testing/selftests/net/lib/xdp_helper.c
+index eb025a9f35b1..87b45f0538ee 100644
+--- a/tools/testing/selftests/net/lib/xdp_helper.c
++++ b/tools/testing/selftests/net/lib/xdp_helper.c
+@@ -19,15 +19,65 @@
+ 
+ static void print_usage(const char *bin)
+ {
+-	fprintf(stderr, "Usage: %s ifindex queue_id [-z]\n\n"
+-		"where:\n\t-z: force zerocopy mode", bin);
++	fprintf(stderr, "Usage: %s ifindex queue_id [-z] [-t frame_hex]\n\n"
++		"where:\n\t-z: force zerocopy mode\n"
++		"\t-t: send one frame, given in hex, and exit\n", bin);
++}
++
++static int parse_frame(unsigned char *buf, const char *hex)
++{
++	size_t len = strlen(hex) / 2;
++	size_t i;
++
++	if (!len || len > 2048 || strlen(hex) % 2)
++		return -1;
++	for (i = 0; i < len; i++)
++		if (sscanf(hex + 2 * i, "%2hhx", &buf[i]) != 1)
++			return -1;
++	return len;
++}
++
++static int send_frame(int sock_fd, __u32 len)
++{
++	struct xdp_mmap_offsets off;
++	socklen_t optlen = sizeof(off);
++	struct xdp_desc *desc;
++	size_t tx_sz;
++	int ret = 0;
++	char *tx;
++
++	if (getsockopt(sock_fd, SOL_XDP, XDP_MMAP_OFFSETS, &off, &optlen)) {
++		perror("getsockopt failed");
++		return 1;
++	}
++
++	tx_sz = off.tx.desc + NUM_DESC * sizeof(*desc);
++	tx = mmap(NULL, tx_sz, PROT_READ | PROT_WRITE, MAP_SHARED, sock_fd,
++		  XDP_PGOFF_TX_RING);
++	if (tx == MAP_FAILED) {
++		perror("TX ring mmap failed");
++		return 1;
++	}
++
++	desc = (struct xdp_desc *)(tx + off.tx.desc);
++	desc->addr = 0;
++	desc->len = len;
++	__atomic_store_n((__u32 *)(tx + off.tx.producer), 1, __ATOMIC_RELEASE);
++
++	if (sendto(sock_fd, NULL, 0, MSG_DONTWAIT, NULL, 0) < 0) {
++		perror("sendto failed");
++		ret = 1;
++	}
++
++	munmap(tx, tx_sz);
++	return ret;
+ }
+ 
+ /* this is a simple helper program that creates an XDP socket and does the
+  * minimum necessary to get bind() to succeed.
+  *
+- * this test program is not intended to actually process packets, but could be
+- * extended in the future if that is actually needed.
++ * without -t it does not process packets. with -t it sends one frame
++ * through the TX ring and exits.
+  *
+  * it is used by queues.py to ensure the xsk netlinux attribute is set
+  * correctly.
+@@ -37,13 +87,17 @@ int main(int argc, char **argv)
+ 	struct xdp_umem_reg umem_reg = { 0 };
+ 	struct sockaddr_xdp sxdp = { 0 };
+ 	int num_desc = NUM_DESC;
++	char *frame = NULL;
++	int frame_len = 0;
+ 	void *umem_area;
+ 	int retry = 0;
+ 	int ifindex;
+ 	int sock_fd;
+ 	int queue;
++	int opt;
++	int ret;
+ 
+-	if (argc != 3 && argc != 4) {
++	if (argc < 3) {
+ 		print_usage(argv[0]);
+ 		return 1;
+ 	}
+@@ -94,13 +148,37 @@ int main(int argc, char **argv)
+ 	sxdp.sxdp_queue_id = queue;
+ 	sxdp.sxdp_flags = 0;
+ 
+-	if (argc > 3) {
+-		if (!strcmp(argv[3], "-z")) {
+-			sxdp.sxdp_flags = XDP_ZEROCOPY;
+-		} else {
++	optind = 3; /* skip ifindex and queue_id */
++	while ((opt = getopt(argc, argv, "zt:")) != -1) {
++		switch (opt) {
++		case 'z':
++			sxdp.sxdp_flags |= XDP_ZEROCOPY;
++			break;
++		case 't':
++			sxdp.sxdp_flags |= XDP_COPY;
++			frame = optarg;
++			break;
++		default:
++			print_usage(argv[0]);
++			return 1;
++		}
++	}
++	if (optind != argc) {
++		print_usage(argv[0]);
++		return 1;
++	}
++
++	if (frame) {
++		frame_len = parse_frame(umem_area, frame);
++		if (frame_len < 0) {
+ 			print_usage(argv[0]);
+ 			return 1;
+ 		}
++		if (setsockopt(sock_fd, SOL_XDP, XDP_TX_RING, &num_desc,
++			       sizeof(num_desc))) {
++			perror("setsockopt XDP_TX_RING failed");
++			return 1;
++		}
+ 	}
+ 
+ 	while (1) {
+@@ -119,6 +197,12 @@ int main(int argc, char **argv)
+ 		}
+ 	}
+ 
++	if (frame) {
++		ret = send_frame(sock_fd, frame_len);
++		close(sock_fd);
++		return ret;
++	}
++
+ 	ksft_ready();
+ 	ksft_wait();
+ 
+-- 
+2.56.0
+
+From 6a36b2b324244c0bd03e2a2a0aa9c4728dc4f9bb Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Thu, 12 Nov 2026 00:08:10 +0000
+Subject: [PATCH net-next v4 05/13] selftests: net: add test for XDP headroom
+ on a veth or netkit peer
+
+Generic XDP copies an skb with less than XDP_PACKET_HEADROOM (256 bytes)
+of headroom. When XDP is attached to one end of a veth pair, the kernel
+now sets xdp_headroom of the other end. A locally generated packet
+then has enough headroom, and generic XDP no longer copies it.
+
+Test this for six senders. Each one allocates the skb in a different
+place: UDP over IPv4 and IPv6, raw sockets with IPPROTO_RAW over IPv4
+and IPv6, AF_PACKET and AF_XDP in copy mode. xdp_helper -t sends the
+AF_XDP frame. The peer runs xdp_dummy in generic mode.
+
+tx_extra_headroom.bpf.c is a TC program. For the test packet it records
+needed_headroom, tx_extra_headroom and xdp_headroom of skb->dev in
+bytes, the headroom of the skb and skb->pp_recycle. For a frags program,
+generic XDP copies a packet into a page_pool page. At TC ingress of the
+peer, pp_recycle then shows whether the packet was copied. A packet
+socket for ETH_P_ALL on the sender holds a clone of the skb, which
+forces a copy. This checks that pp_recycle detects the copy.
+
+netkit implements ndo_get_peer_dev too, so the same holds for a netkit
+pair. Test it once, with UDP over IPv4 and netkit in L2 mode.
+
+test_detach attaches native or generic XDP to veth1. xdp_headroom of
+veth0 must then be XDP_PACKET_HEADROOM, and 0 after detach.
+
+test_bond adds veth1 to a bond and attaches native XDP to the bond,
+which propagates it to veth1. xdp_headroom of veth0 must again be
+XDP_PACKET_HEADROOM, and 0 after detach.
+
+test_bridge_vxlan attaches XDP to veth1 and records the headroom of a
+packet. Then it adds veth1 to a bridge with a vxlan port, which raises
+needed_headroom of both devices. XDP_PACKET_HEADROOM already covers
+needed_headroom, so the headroom of the next packet must be the same.
+
+The test does not check for netkit, bonding, bridge or vxlan, because
+the selftests/net config enables them.
+
+Mount bpffs on /sys/fs/bpf if needed, as bpf_offload.py does for
+debugfs.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- Check xdp_headroom instead of tx_extra_headroom. Add the vxlan port
+  after the XDP attach, and check that the headroom does not change.
+
+v3:
+- Mount bpffs on /sys/fs/bpf if needed (Paolo).
+
+v2:
+- v1 4/8 tested IFLA_TX_EXTRA_HEADROOM and is dropped with it.
+- Built from v1 7/8. Attach XDP to the peer instead of setting
+  IFLA_TX_EXTRA_HEADROOM.
+- Detect the copy with skb->pp_recycle instead of comparing the
+  headroom before and after the attach.
+- Add the cloned, netkit, detach, bond and bridge cases.
+---
+ tools/testing/selftests/net/Makefile          |   1 +
+ tools/testing/selftests/net/lib/xdp_helper.c  |   2 +-
+ .../selftests/net/tx_extra_headroom.bpf.c     |  89 ++++++
+ .../selftests/net/tx_extra_headroom.py        | 287 ++++++++++++++++++
+ 4 files changed, 378 insertions(+), 1 deletion(-)
+ create mode 100644 tools/testing/selftests/net/tx_extra_headroom.bpf.c
+ create mode 100755 tools/testing/selftests/net/tx_extra_headroom.py
+
+diff --git a/tools/testing/selftests/net/Makefile b/tools/testing/selftests/net/Makefile
+index 4409ecaf0b5f..e01474d36d74 100644
+--- a/tools/testing/selftests/net/Makefile
++++ b/tools/testing/selftests/net/Makefile
+@@ -125,6 +125,7 @@ TEST_PROGS := \
+ 	test_vxlan_vnifiltering.sh \
+ 	tfo_passive.sh \
+ 	traceroute.sh \
++	tx_extra_headroom.py \
+ 	txtimestamp.sh \
+ 	udpgro.sh \
+ 	udpgro_bench.sh \
+diff --git a/tools/testing/selftests/net/lib/xdp_helper.c b/tools/testing/selftests/net/lib/xdp_helper.c
+index 87b45f0538ee..002e8a8f0221 100644
+--- a/tools/testing/selftests/net/lib/xdp_helper.c
++++ b/tools/testing/selftests/net/lib/xdp_helper.c
+@@ -80,7 +80,7 @@ static int send_frame(int sock_fd, __u32 len)
+  * through the TX ring and exits.
+  *
+  * it is used by queues.py to ensure the xsk netlinux attribute is set
+- * correctly.
++ * correctly, and by tx_extra_headroom.py to send a frame.
+  */
+ int main(int argc, char **argv)
+ {
+diff --git a/tools/testing/selftests/net/tx_extra_headroom.bpf.c b/tools/testing/selftests/net/tx_extra_headroom.bpf.c
+new file mode 100644
+index 000000000000..b988f9300d9b
+--- /dev/null
++++ b/tools/testing/selftests/net/tx_extra_headroom.bpf.c
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Record the headroom fields of a test packet. */
++#include <stdbool.h>
++#include <linux/bpf.h>
++#include <linux/if_ether.h>
++#include <linux/in.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/udp.h>
++#include <bpf/bpf_core_read.h>
++#include <bpf/bpf_endian.h>
++#include <bpf/bpf_helpers.h>
++
++#define UDP_TEST_PORT 9999
++
++struct net_device {
++	unsigned short needed_headroom;
++	unsigned char tx_extra_headroom;
++	unsigned char xdp_headroom;
++} __attribute__((preserve_access_index));
++
++struct sk_buff {
++	struct net_device *dev;
++	unsigned char *head;
++	unsigned char *data;
++	__u8 pp_recycle:1;
++} __attribute__((preserve_access_index));
++
++void *bpf_cast_to_kern_ctx(void *obj) __ksym;
++
++__u32 count;
++__u32 needed_headroom;
++__u32 tx_extra_headroom;
++__u32 xdp_headroom;
++bool pp_recycle;
++__u32 headroom;
++
++static bool is_test_packet(struct __sk_buff *skb)
++{
++	struct ipv6hdr ip6h;
++	struct udphdr udph;
++	struct iphdr iph;
++	__u32 off;
++
++	if (skb->protocol == bpf_htons(ETH_P_IP)) {
++		if (bpf_skb_load_bytes(skb, ETH_HLEN, &iph, sizeof(iph)))
++			return false;
++		if (iph.protocol != IPPROTO_UDP)
++			return false;
++		off = ETH_HLEN + sizeof(iph);
++	} else if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
++		if (bpf_skb_load_bytes(skb, ETH_HLEN, &ip6h, sizeof(ip6h)))
++			return false;
++		if (ip6h.nexthdr != IPPROTO_UDP)
++			return false;
++		off = ETH_HLEN + sizeof(ip6h);
++	} else {
++		return false;
++	}
++
++	if (bpf_skb_load_bytes(skb, off, &udph, sizeof(udph)))
++		return false;
++
++	return udph.dest == bpf_htons(UDP_TEST_PORT);
++}
++
++/* Attached at tcx ingress and at tcx egress. */
++SEC("tc")
++int record(struct __sk_buff *skb)
++{
++	struct sk_buff *kskb;
++
++	if (!is_test_packet(skb))
++		return TCX_NEXT;
++
++	kskb = bpf_cast_to_kern_ctx(skb);
++	needed_headroom = kskb->dev->needed_headroom;
++	/* Both fields are in units of 4 bytes. */
++	tx_extra_headroom = kskb->dev->tx_extra_headroom * 4;
++	xdp_headroom = kskb->dev->xdp_headroom * 4;
++	headroom = kskb->data - kskb->head;
++	/* Set when generic XDP copied the skb into a page_pool page. */
++	pp_recycle = BPF_CORE_READ_BITFIELD(kskb, pp_recycle);
++	count++;
++
++	return TCX_NEXT;
++}
++
++char _license[] SEC("license") = "GPL";
+diff --git a/tools/testing/selftests/net/tx_extra_headroom.py b/tools/testing/selftests/net/tx_extra_headroom.py
+new file mode 100755
+index 000000000000..b8e7304bf933
+--- /dev/null
++++ b/tools/testing/selftests/net/tx_extra_headroom.py
+@@ -0,0 +1,287 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0
++
++"""Tests for tx_extra_headroom."""
++
++import socket
++import struct
++from pathlib import Path
++
++from lib.py import ksft_run, ksft_exit, ksft_eq, ksft_gt
++from lib.py import KsftSkipEx, KsftFailEx
++from lib.py import ksft_busy_wait, ksft_variants, KsftNamedVariant
++from lib.py import cmd, defer, ip, bpftool, bpf_prog_map_ids
++from lib.py import NetNS, NetNSEnter
++
++BPF_OBJ = Path(__file__).parent / "tx_extra_headroom.bpf.o"
++XDP_OBJ = Path(__file__).parent / "lib/xdp_dummy.bpf.o"
++XDP_HELPER = Path(__file__).parent / "lib/xdp_helper"
++PIN_DIR = Path("/sys/fs/bpf/tx_extra_headroom")
++PORT = 9999  # UDP_TEST_PORT in tx_extra_headroom.bpf.c
++ETH_P_ALL = 0x0003
++XDP_PACKET_HEADROOM = 256
++
++
++def _setup_addrs(peer_ns, dev, peer):
++    """Add addresses to dev and to peer in peer_ns, and bring both up."""
++    ip(f"addr add 192.0.2.1/24 dev {dev}")
++    ip(f"addr add 2001:db8::1/64 dev {dev} nodad")
++    ip(f"link set {dev} up")
++    ip(f"addr add 192.0.2.2/24 dev {peer}", ns=peer_ns)
++    ip(f"addr add 2001:db8::2/64 dev {peer} nodad", ns=peer_ns)
++    ip(f"link set {peer} up", ns=peer_ns)
++    peer_mac = ip(f"link show dev {peer}", json=True, ns=peer_ns)[0]["address"]
++    for addr in ("192.0.2.2", "2001:db8::2"):
++        ip(f"neigh replace {addr} lladdr {peer_mac} dev {dev} nud permanent")
++
++
++def _setup_veth(peer_ns):
++    """Create veth0 in the current netns and its peer veth1 in peer_ns."""
++    ip("link add veth0 type veth peer name veth1")
++    ip(f"link set veth1 netns {peer_ns}")
++    _setup_addrs(peer_ns, "veth0", "veth1")
++
++
++def _attach_xdp(peer_ns, mode="xdpgeneric", dev="veth1"):
++    """Attach xdp_dummy to dev in peer_ns."""
++    # For a frags program, generic XDP copies into a page_pool page.
++    ip(f"link set dev {dev} {mode} obj {XDP_OBJ} sec xdp.frags", ns=peer_ns)
++
++
++def _load_progs():
++    """Load the programs of BPF_OBJ, return the id of their .bss map."""
++    cmd(f"rm -rf {PIN_DIR}", shell=True, fail=False)
++    bpftool(f"prog loadall {BPF_OBJ} {PIN_DIR}")
++    defer(cmd, f"rm -rf {PIN_DIR}", shell=True, fail=False)
++    prog_id = bpftool(f"prog show pinned {PIN_DIR}/record", json=True)["id"]
++    return next(map_id for name, map_id in bpf_prog_map_ids(prog_id).items()
++                if name.endswith(".bss"))
++
++
++def _attach_tcx(dev, direction, prog):
++    """Attach program prog to tcx ingress or egress of dev."""
++    bpftool(f"net attach tcx_{direction} pinned {PIN_DIR}/{prog} dev {dev}")
++
++
++def _read_bss(map_id):
++    """Return the global variables of the programs as a dict."""
++    dump = bpftool(f"map dump id {map_id}", json=True)[0]
++    return {name: val for var in dump["formatted"]["value"][".bss"]
++            for name, val in var.items()}
++
++
++def _send_udp4():
++    """Send one UDP packet from veth0 to veth1."""
++    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
++        s.sendto(b"x", ("192.0.2.2", PORT))
++
++
++def _send_udp6():
++    """Send one UDP packet from veth0 to veth1 over IPv6."""
++    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
++        s.sendto(b"x", ("2001:db8::2", PORT))
++
++
++def _csum(data):
++    """Return the Internet checksum of data."""
++    data += b"\0" * (len(data) % 2)
++    return 0xffff - sum(struct.unpack(f"!{len(data) // 2}H", data)) % 0xffff
++
++
++def _ipv4_udp():
++    """Return an IPv4 UDP packet from veth0 to veth1."""
++    udp = struct.pack("!HHHH", PORT, PORT, 9, 0) + b"x"
++    iph = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0, 64,
++                      socket.IPPROTO_UDP, 0, socket.inet_aton("192.0.2.1"),
++                      socket.inet_aton("192.0.2.2"))
++    return iph[:10] + struct.pack("!H", _csum(iph)) + iph[12:] + udp
++
++
++def _ipv6_udp():
++    """Return an IPv6 UDP packet from veth0 to veth1."""
++    src = socket.inet_pton(socket.AF_INET6, "2001:db8::1")
++    dst = socket.inet_pton(socket.AF_INET6, "2001:db8::2")
++    udp = struct.pack("!HHHH", PORT, PORT, 9, 0) + b"x"
++    pseudo = src + dst + struct.pack("!IxxxB", len(udp), socket.IPPROTO_UDP)
++    udp = udp[:6] + struct.pack("!H", _csum(pseudo + udp)) + udp[8:]
++    return (struct.pack("!IHBB", 6 << 28, len(udp), socket.IPPROTO_UDP, 64) +
++            src + dst + udp)
++
++
++def _eth_frame():
++    """Return an Ethernet frame with _ipv4_udp() from veth0 to veth1."""
++    src = ip("link show dev veth0", json=True)[0]["address"]
++    dst = ip("neigh show 192.0.2.2 dev veth0", json=True)[0]["lladdr"]
++    return bytes.fromhex((dst + src).replace(":", "") + "0800") + _ipv4_udp()
++
++
++def _send_raw4():
++    """Send one UDP packet from veth0 to veth1 with an IPv4 raw socket."""
++    with socket.socket(socket.AF_INET, socket.SOCK_RAW,
++                       socket.IPPROTO_RAW) as s:
++        s.sendto(_ipv4_udp(), ("192.0.2.2", 0))
++
++
++def _send_raw6():
++    """Send one UDP packet from veth0 to veth1 with an IPv6 raw socket."""
++    with socket.socket(socket.AF_INET6, socket.SOCK_RAW,
++                       socket.IPPROTO_RAW) as s:
++        s.sendto(_ipv6_udp(), ("2001:db8::2", 0))
++
++
++def _send_packet():
++    """Send one UDP packet from veth0 to veth1 with an AF_PACKET socket."""
++    # With protocol 0 the socket receives nothing, so the skb is not cloned.
++    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as s:
++        s.bind(("veth0", 0))
++        s.send(_eth_frame())
++
++
++def _send_xsk():
++    """Send one UDP packet from veth0 to veth1 with an AF_XDP socket."""
++    xdp = cmd(f"{XDP_HELPER} - -", fail=False)
++    if xdp.ret == 255:
++        raise KsftSkipEx("AF_XDP unsupported")
++    if xdp.ret > 0:
++        raise KsftFailEx("unable to create AF_XDP socket")
++    ifindex = socket.if_nametoindex("veth0")
++    cmd(f"{XDP_HELPER} {ifindex} 0 -t {_eth_frame().hex()}")
++
++
++@ksft_variants([
++    KsftNamedVariant("udp4", _send_udp4),
++    KsftNamedVariant("udp6", _send_udp6),
++    KsftNamedVariant("raw4", _send_raw4),
++    KsftNamedVariant("raw6", _send_raw6),
++    KsftNamedVariant("packet", _send_packet),
++    KsftNamedVariant("xsk", _send_xsk),
++])
++def test_peer_xdp(send) -> None:
++    """Check that generic XDP on the veth peer does not copy the skb.
++
++    Each sender allocates the skb in a different function.
++    """
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_xdp(peer_ns)
++        with NetNSEnter(str(peer_ns)):
++            _attach_tcx("veth1", "ingress", "record")
++        send()
++        ksft_busy_wait(lambda: _read_bss(map_id)["count"] == 1)
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["pp_recycle"], False, "generic XDP copied the skb")
++
++
++def test_peer_xdp_cloned() -> None:
++    """Check that pp_recycle is set when generic XDP copies a cloned skb."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_xdp(peer_ns)
++        with NetNSEnter(str(peer_ns)):
++            _attach_tcx("veth1", "ingress", "record")
++        # A packet socket for ETH_P_ALL holds a clone of the skb, so generic
++        # XDP copies it.
++        with socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
++                           socket.htons(ETH_P_ALL)) as s:
++            s.bind(("veth0", 0))
++            _send_udp4()
++            ksft_busy_wait(lambda: _read_bss(map_id)["count"] == 1)
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["pp_recycle"], True, "generic XDP did not copy the skb")
++
++
++def test_peer_xdp_netkit() -> None:
++    """Check that generic XDP on the netkit peer does not copy the skb."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        # L2 mode has MAC addresses and ARP, as on veth.
++        ip(f"link add nk0 type netkit mode l2 peer name nk1 netns {peer_ns}")
++        _setup_addrs(peer_ns, "nk0", "nk1")
++        map_id = _load_progs()
++        _attach_xdp(peer_ns, dev="nk1")
++        with NetNSEnter(str(peer_ns)):
++            _attach_tcx("nk1", "ingress", "record")
++        _send_udp4()
++        ksft_busy_wait(lambda: _read_bss(map_id)["count"] == 1)
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["pp_recycle"], False, "generic XDP copied the skb")
++
++
++@ksft_variants([
++    KsftNamedVariant("generic", "xdpgeneric"),
++    KsftNamedVariant("native", "xdpdrv"),
++])
++def test_detach(mode) -> None:
++    """Check that XDP on the veth peer sets xdp_headroom until detach."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        _attach_xdp(peer_ns, mode)
++        _send_udp4()
++        ksft_eq(_read_bss(map_id)["xdp_headroom"], XDP_PACKET_HEADROOM)
++        ip(f"link set dev veth1 {mode} off", ns=peer_ns)
++        _send_udp4()
++        ksft_eq(_read_bss(map_id)["xdp_headroom"], 0)
++
++
++def test_bond() -> None:
++    """Check that XDP that a bond propagates to the veth peer counts."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        ip("link add bond0 type bond mode balance-rr", ns=peer_ns)
++        # A bond only enslaves a device that is down.
++        ip("link set dev veth1 down", ns=peer_ns)
++        ip("link set dev veth1 master bond0", ns=peer_ns)
++        _attach_xdp(peer_ns, "xdpdrv", "bond0")
++        _send_udp4()
++        ksft_eq(_read_bss(map_id)["xdp_headroom"], XDP_PACKET_HEADROOM)
++        ip("link set dev bond0 xdpdrv off", ns=peer_ns)
++        _send_udp4()
++        ksft_eq(_read_bss(map_id)["xdp_headroom"], 0)
++
++
++def test_bridge_vxlan() -> None:
++    """Check that the next packet uses a later change of needed_headroom."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        _attach_xdp(peer_ns)
++        _send_udp4()
++        headroom = _read_bss(map_id)["headroom"]
++        ip("link add br0 type bridge", ns=peer_ns)
++        ip("link set dev veth1 master br0", ns=peer_ns)
++        # The bridge raises needed_headroom of veth1, and of veth0 with it.
++        ip("link add vxlan0 type vxlan id 1 dstport 4789", ns=peer_ns)
++        ip("link set dev vxlan0 master br0", ns=peer_ns)
++        _send_udp4()
++        bss = _read_bss(map_id)
++
++    ksft_gt(bss["needed_headroom"], 0,
++            "vxlan port did not raise needed_headroom")
++    # XDP_PACKET_HEADROOM covers needed_headroom, so nothing is added.
++    ksft_eq(bss["headroom"], headroom)
++
++
++def main() -> None:
++    """Run all test cases."""
++    if "/sys/fs/bpf type bpf" not in cmd("mount").stdout:
++        cmd("mount -t bpf bpffs /sys/fs/bpf")
++    ksft_run([test_peer_xdp,
++              test_peer_xdp_cloned,
++              test_peer_xdp_netkit,
++              test_detach,
++              test_bond,
++              test_bridge_vxlan])
++    ksft_exit()
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.0
+
+From 9caa82147903cad8fc443d620bd8810675fabc6a Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Thu, 12 Nov 2026 00:10:22 +0000
+Subject: [PATCH net-next v4 06/13] bpf, tcx: Set tx_extra_headroom from a decl
+ tag on egress programs
+
+A program at TC egress can push headers, for example to encapsulate a
+packet. A locally generated UDP, raw or AF_PACKET packet gets only
+LL_RESERVED_SPACE() of headroom, so bpf_skb_adjust_room() reallocates
+every such packet.
+
+The kernel cannot know how many bytes a program pushes, so the program
+declares it with a BTF decl tag on its main function:
+
+	SEC("tcx/egress")
+	__attribute__((btf_decl_tag("tx_extra_headroom:64")))
+	int prog(struct __sk_buff *skb)
+
+The verifier parses the tag at load, as it does for
+"exception_callback:". It rejects a tag that does not parse or is above
+NETDEV_TX_EXTRA_HEADROOM_MAX (512 bytes). The verifier stores the value
+in struct bpf_prog_aux, in a hole after freplace_link_cnt, so the struct
+does not grow.
+
+The egress programs of a device run one after another, so their pushes
+add up. On each attach, detach or replace, tcx adds up the tags under
+RTNL and rounds the sum up to 4 bytes. tx_extra_headroom also holds
+other values, such as the veth attribute of a later patch. So tcx limits
+the sum to NETDEV_TX_EXTRA_HEADROOM_MAX minus those values.
+
+tcx keeps the result in struct tcx_entry, in a hole after miniq_active,
+so the struct does not grow. It replaces the old result in
+tx_extra_headroom with the new one, instead of recalculating
+tx_extra_headroom.
+
+Tags on ingress programs, tail call targets and freplace programs are
+ignored, like "exception_callback:" on subprogs. An ingress program does
+not see transmitted packets. The other two are never attached at tcx,
+and the tag of the attached program covers the whole chain.
+
+Only tcx is supported. A cls_bpf filter is attached to a tc block, which
+can be shared by several devices.
+
+Suggested-by: Dragos Tatulea <dtatulea@nvidia.com>
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- Add the tags to tx_extra_headroom and subtract the value added before,
+  instead of recalculating tx_extra_headroom (Willem).
+- Document that AF_XDP and AF_PACKET with PACKET_QDISC_BYPASS skip
+  TC egress.
+
+v3:
+- Document the -EEXIST failure for two tags (Sashiko).
+- Name the packets that get only LL_RESERVED_SPACE() of headroom
+  (Sashiko).
+
+v2:
+- New patch, replaces IFLA_TX_EXTRA_HEADROOM for the TC egress case
+  (Dragos, Willem, Stephen).
+---
+ Documentation/networking/netdevices.rst | 26 +++++++++++++++++++
+ include/linux/bpf.h                     |  1 +
+ include/net/tcx.h                       |  1 +
+ kernel/bpf/tcx.c                        | 27 ++++++++++++++++++++
+ kernel/bpf/verifier.c                   | 34 +++++++++++++++++++++++++
+ 5 files changed, 89 insertions(+)
+
+diff --git a/Documentation/networking/netdevices.rst b/Documentation/networking/netdevices.rst
+index ce4212812822..c44e380b7e1b 100644
+--- a/Documentation/networking/netdevices.rst
++++ b/Documentation/networking/netdevices.rst
+@@ -469,6 +469,32 @@ allocation uses the new value. Together with ``tx_extra_headroom``, this
+ part is at most 512 bytes. Native XDP on veth still copies locally
+ generated packets, because their head is not a page fragment.
+ 
++The kernel sets ``tx_extra_headroom`` of a device to the sum of these
++values, each rounded up to a multiple of 4 bytes:
++
++* the headroom that each program at tcx egress of the device declares,
++  added up
++
++The headroom of the tcx programs is limited so that the sum stays at
++most 512 bytes.
++
++AF_XDP and AF_PACKET with ``PACKET_QDISC_BYPASS`` skip TC egress, so their
++packets do not use the headroom of the tcx programs.
++
++A program at tcx egress declares its headroom with a BTF decl tag on its
++main function. The value is a decimal number of bytes:
++
++.. code-block:: c
++
++  SEC("tcx/egress")
++  __attribute__((btf_decl_tag("tx_extra_headroom:64")))
++  int prog(struct __sk_buff *skb)
++
++The tag of the attached program covers the whole tail call chain. Tags on
++tail call targets, freplace programs and programs at tcx ingress are
++ignored. Loading a program whose tag is above 512 or does not parse fails
++with ``-EINVAL``. Loading a program with two tags fails with ``-EEXIST``.
++
+ NETDEV_INTERNAL symbol namespace
+ ================================
+ 
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index a6976776e90b..eeb2f1a76ae6 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -1965,6 +1965,7 @@ struct bpf_prog_aux {
+ 	u64 (*bpf_exception_cb)(u64 cookie, u64 sp, u64 bp, u64, u64);
+ 	u16 stack_arg_sp_adjust;
+ 	u16 freplace_link_cnt; /* counts freplace links extending this prog */
++	u16 tx_extra_headroom; /* from the "tx_extra_headroom:" decl tag */
+ #ifdef CONFIG_SECURITY
+ 	void *security;
+ #endif
+diff --git a/include/net/tcx.h b/include/net/tcx.h
+index 23a61af13547..192ebcb474e4 100644
+--- a/include/net/tcx.h
++++ b/include/net/tcx.h
+@@ -14,6 +14,7 @@ struct tcx_entry {
+ 	struct mini_Qdisc __rcu *miniq;
+ 	struct bpf_mprog_bundle bundle;
+ 	u32 miniq_active;
++	u8 tx_extra_headroom;
+ 	struct rcu_head rcu;
+ };
+ 
+diff --git a/kernel/bpf/tcx.c b/kernel/bpf/tcx.c
+index 02db0113b8e7..750dc4a00b24 100644
+--- a/kernel/bpf/tcx.c
++++ b/kernel/bpf/tcx.c
+@@ -7,6 +7,28 @@
+ 
+ #include <net/tcx.h>
+ 
++static void tcx_set_tx_extra_headroom(struct net_device *dev,
++				      struct bpf_mprog_entry *entry,
++				      struct bpf_mprog_entry *entry_new,
++				      bool ingress)
++{
++	struct tcx_entry *tcx = tcx_entry(entry);
++	unsigned int base = dev->tx_extra_headroom - tcx->tx_extra_headroom;
++	unsigned int headroom = 0;
++	struct bpf_mprog_fp *fp;
++	struct bpf_prog *prog;
++
++	if (ingress)
++		return;
++	if (entry_new)
++		bpf_mprog_foreach_prog(entry_new, fp, prog)
++			headroom += prog->aux->tx_extra_headroom;
++	headroom = min(DIV_ROUND_UP(headroom, 4),
++		       NETDEV_TX_EXTRA_HEADROOM_MAX / 4 - base);
++	tcx->tx_extra_headroom = headroom;
++	WRITE_ONCE(dev->tx_extra_headroom, base + headroom);
++}
++
+ int tcx_prog_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+ {
+ 	bool created, ingress = attr->attach_type == BPF_TCX_INGRESS;
+@@ -46,6 +68,7 @@ int tcx_prog_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+ 			tcx_skeys_inc(ingress);
+ 		}
+ 		bpf_mprog_commit(entry);
++		tcx_set_tx_extra_headroom(dev, entry, entry_new, ingress);
+ 	} else if (created) {
+ 		tcx_entry_free(entry);
+ 	}
+@@ -84,6 +107,7 @@ int tcx_prog_detach(const union bpf_attr *attr, struct bpf_prog *prog)
+ 		tcx_entry_sync();
+ 		tcx_skeys_dec(ingress);
+ 		bpf_mprog_commit(entry);
++		tcx_set_tx_extra_headroom(dev, entry, entry_new, ingress);
+ 		if (!entry_new)
+ 			tcx_entry_free(entry);
+ 	}
+@@ -160,6 +184,7 @@ static int tcx_link_prog_attach(struct bpf_link *link, u32 flags, u32 id_or_fd,
+ 			tcx_skeys_inc(ingress);
+ 		}
+ 		bpf_mprog_commit(entry);
++		tcx_set_tx_extra_headroom(dev, entry, entry_new, ingress);
+ 	} else if (created) {
+ 		tcx_entry_free(entry);
+ 	}
+@@ -191,6 +216,7 @@ static void tcx_link_release(struct bpf_link *link)
+ 		tcx_entry_sync();
+ 		tcx_skeys_dec(ingress);
+ 		bpf_mprog_commit(entry);
++		tcx_set_tx_extra_headroom(dev, entry, entry_new, ingress);
+ 		if (!entry_new)
+ 			tcx_entry_free(entry);
+ 		tcx->dev = NULL;
+@@ -237,6 +263,7 @@ static int tcx_link_update(struct bpf_link *link, struct bpf_prog *nprog,
+ 		oprog = xchg(&link->prog, nprog);
+ 		bpf_prog_put(oprog);
+ 		bpf_mprog_commit(entry);
++		tcx_set_tx_extra_headroom(dev, entry, entry_new, ingress);
+ 	}
+ out:
+ 	rtnl_unlock();
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index 85fec1f38927..44cf8cf1fd28 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -2684,6 +2684,36 @@ static int add_subprog(struct bpf_verifier_env *env, int off)
+ 	return i;
+ }
+ 
++static int bpf_find_tx_extra_headroom(struct bpf_verifier_env *env)
++{
++	struct bpf_prog_aux *aux = env->prog->aux;
++	const struct btf_type *t;
++	const char *value;
++	u16 headroom;
++	int ret;
++
++	if (!aux->func_info_cnt)
++		return 0;
++	t = btf_type_by_id(aux->btf, aux->func_info[0].type_id);
++	value = btf_find_decl_tag_value(aux->btf, t, -1, "tx_extra_headroom:");
++	if (IS_ERR(value)) {
++		ret = PTR_ERR(value);
++		if (ret == -ENOENT)
++			ret = 0;
++		else if (ret == -EEXIST)
++			verbose(env,
++				"multiple tx_extra_headroom tags for main subprog\n");
++		return ret;
++	}
++	if (!isdigit(*value) || kstrtou16(value, 10, &headroom) ||
++	    headroom > NETDEV_TX_EXTRA_HEADROOM_MAX) {
++		verbose(env, "invalid tx_extra_headroom tag '%s'\n", value);
++		return -EINVAL;
++	}
++	aux->tx_extra_headroom = headroom;
++	return 0;
++}
++
+ static int bpf_find_exception_callback_insn_off(struct bpf_verifier_env *env)
+ {
+ 	struct bpf_prog_aux *aux = env->prog->aux;
+@@ -3265,6 +3295,10 @@ static int add_subprogs(struct bpf_verifier_env *env)
+ 		}
+ 	}
+ 
++	ret = bpf_find_tx_extra_headroom(env);
++	if (ret < 0)
++		return ret;
++
+ 	ret = bpf_find_exception_callback_insn_off(env);
+ 	if (ret < 0)
+ 		return ret;
+-- 
+2.56.0
+
+From 634b8c2dc142d585b868f8b96ec5aa803899ce10 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Tue, 8 Dec 2026 18:43:42 +0000
+Subject: [PATCH net-next v4 07/13] libbpf: Add __tx_extra_headroom() macro
+
+Add a __tx_extra_headroom() macro for the "tx_extra_headroom:<bytes>"
+decl tag, so that a program at tcx egress can declare its headroom like
+this:
+
+	SEC("tcx/egress")
+	__tx_extra_headroom(64)
+	int prog(struct __sk_buff *skb)
+
+The argument goes into the tag as written, so it must be a decimal
+number. Name the macro in netdevices.rst.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- New patch.
+---
+ Documentation/networking/netdevices.rst | 2 ++
+ tools/lib/bpf/bpf_helpers.h             | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/Documentation/networking/netdevices.rst b/Documentation/networking/netdevices.rst
+index c44e380b7e1b..2c886d5d4393 100644
+--- a/Documentation/networking/netdevices.rst
++++ b/Documentation/networking/netdevices.rst
+@@ -490,6 +490,8 @@ main function. The value is a decimal number of bytes:
+   __attribute__((btf_decl_tag("tx_extra_headroom:64")))
+   int prog(struct __sk_buff *skb)
+ 
++libbpf provides ``__tx_extra_headroom(64)`` for this tag.
++
+ The tag of the attached program covers the whole tail call chain. Tags on
+ tail call targets, freplace programs and programs at tcx ingress are
+ ignored. Loading a program whose tag is above 512 or does not parse fails
+diff --git a/tools/lib/bpf/bpf_helpers.h b/tools/lib/bpf/bpf_helpers.h
+index 9d160b5b9c0e..c31a8837ac5e 100644
+--- a/tools/lib/bpf/bpf_helpers.h
++++ b/tools/lib/bpf/bpf_helpers.h
+@@ -217,6 +217,8 @@ enum libbpf_tristate {
+ #define __arg_trusted __attribute((btf_decl_tag("arg:trusted")))
+ #define __arg_untrusted __attribute((btf_decl_tag("arg:untrusted")))
+ #define __arg_arena __attribute((btf_decl_tag("arg:arena")))
++#define __tx_extra_headroom(bytes) \
++	__attribute__((btf_decl_tag("tx_extra_headroom:" #bytes)))
+ 
+ #ifndef ___bpf_concat
+ #define ___bpf_concat(a, b) a ## b
+-- 
+2.56.0
+
+From fd19faab91f99a5c40d0478578a7d5fbd54ef6b7 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Wed, 18 Nov 2026 22:18:18 +0000
+Subject: [PATCH net-next v4 08/13] selftests/bpf: Test the tx_extra_headroom
+ decl tag
+
+Check that the verifier accepts a "tx_extra_headroom:" tag of
+NETDEV_TX_EXTRA_HEADROOM_MAX (512 bytes), and rejects a tag above it, a
+tag with a plus sign and two tags on the same program.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- Use __tx_extra_headroom().
+
+v2:
+- New patch.
+---
+ .../selftests/bpf/prog_tests/verifier.c       |  2 +
+ .../bpf/progs/verifier_tx_extra_headroom.c    | 40 +++++++++++++++++++
+ 2 files changed, 42 insertions(+)
+ create mode 100644 tools/testing/selftests/bpf/progs/verifier_tx_extra_headroom.c
+
+diff --git a/tools/testing/selftests/bpf/prog_tests/verifier.c b/tools/testing/selftests/bpf/prog_tests/verifier.c
+index 5a31f04677e0..e11477589608 100644
+--- a/tools/testing/selftests/bpf/prog_tests/verifier.c
++++ b/tools/testing/selftests/bpf/prog_tests/verifier.c
+@@ -126,6 +126,7 @@
+ #include "verifier_subreg.skel.h"
+ #include "verifier_tailcall.skel.h"
+ #include "verifier_tailcall_jit.skel.h"
++#include "verifier_tx_extra_headroom.skel.h"
+ #include "verifier_typedef.skel.h"
+ #include "verifier_uninit.skel.h"
+ #include "verifier_unpriv.skel.h"
+@@ -317,6 +318,7 @@ void test_verifier_subprog_topo(void)        { RUN(verifier_subprog_topo); }
+ void test_verifier_subreg(void)               { RUN(verifier_subreg); }
+ void test_verifier_tailcall(void)             { RUN(verifier_tailcall); }
+ void test_verifier_tailcall_jit(void)         { RUN(verifier_tailcall_jit); }
++void test_verifier_tx_extra_headroom(void)    { RUN(verifier_tx_extra_headroom); }
+ void test_verifier_typedef(void)              { RUN(verifier_typedef); }
+ void test_verifier_uninit(void)               { RUN(verifier_uninit); }
+ void test_verifier_unpriv(void)               { RUN(verifier_unpriv); }
+diff --git a/tools/testing/selftests/bpf/progs/verifier_tx_extra_headroom.c b/tools/testing/selftests/bpf/progs/verifier_tx_extra_headroom.c
+new file mode 100644
+index 000000000000..21432ad6b111
+--- /dev/null
++++ b/tools/testing/selftests/bpf/progs/verifier_tx_extra_headroom.c
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/bpf.h>
++#include <bpf/bpf_helpers.h>
++#include "bpf_misc.h"
++
++SEC("tc")
++__tx_extra_headroom(512)
++__success
++int tag_max(struct __sk_buff *skb)
++{
++	return 0;
++}
++
++SEC("tc")
++__tx_extra_headroom(513)
++__failure __msg("invalid tx_extra_headroom tag '513'")
++int tag_above_max(struct __sk_buff *skb)
++{
++	return 0;
++}
++
++SEC("tc")
++__tx_extra_headroom(+20)
++__failure __msg("invalid tx_extra_headroom tag '+20'")
++int tag_plus_sign(struct __sk_buff *skb)
++{
++	return 0;
++}
++
++SEC("tc")
++__tx_extra_headroom(20)
++__tx_extra_headroom(30)
++__failure __msg("multiple tx_extra_headroom tags for main subprog")
++int tag_twice(struct __sk_buff *skb)
++{
++	return 0;
++}
++
++char _license[] SEC("license") = "GPL";
+-- 
+2.56.0
+
+From dd3737a673e88a8fa0a6bb6aa48193825165d36e Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Thu, 12 Nov 2026 00:13:35 +0000
+Subject: [PATCH net-next v4 09/13] selftests: net: tx_extra_headroom: test a
+ push at TC egress
+
+Add test cases for the "tx_extra_headroom:<bytes>" decl tag on tcx
+egress programs.
+
+The new programs in tx_extra_headroom.bpf.c push 20 or 102 bytes after
+the MAC header with bpf_skb_adjust_room() and record whether skb->head
+changed. A new skb->head means that pskb_expand_head() reallocated the
+packet. The record program of the test runs first and records
+tx_extra_headroom. The cases check that:
+
+- a push without a tag reallocates and a push with a tag of 20 does not;
+- tx_extra_headroom is 20 with the tagged program and 0 after it is
+  detached;
+- with XDP on the peer, tx_extra_headroom is 20 and xdp_headroom is
+  256, and at least 256 bytes are left after the push;
+- with tags of 20 and 102, tx_extra_headroom is 124, the sum rounded up
+  to 4 bytes, and neither push reallocates;
+- with tags of 512 and 20, tx_extra_headroom is 512 and not 532, and
+  XDP on the peer adds nothing above the limit.
+
+The previous patch tests the tags that the verifier rejects.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+The push program follows
+tools/testing/selftests/bpf/progs/test_dst_clear.c.
+
+Replacing a program with BPF_F_REPLACE or BPF_LINK_UPDATE is not
+tested, because bpftool cannot do either.
+
+v4:
+- Check xdp_headroom separately from tx_extra_headroom. Expect the sum
+  of the tags rounded up to 4 bytes. Check the limit with two tags, and
+  that XDP on the peer adds nothing above it.
+- Use __tx_extra_headroom().
+
+v2:
+- Built from v1 5/8. Attach with tcx and declare the headroom with
+  a decl tag, instead of a tc filter and IFLA_TX_EXTRA_HEADROOM.
+- Add the detach, peer XDP, two program and maximum cases.
+---
+ .../selftests/net/tx_extra_headroom.bpf.c     |  58 +++++++++-
+ .../selftests/net/tx_extra_headroom.py        | 100 +++++++++++++++++-
+ 2 files changed, 155 insertions(+), 3 deletions(-)
+
+diff --git a/tools/testing/selftests/net/tx_extra_headroom.bpf.c b/tools/testing/selftests/net/tx_extra_headroom.bpf.c
+index b988f9300d9b..d04f4fad7de8 100644
+--- a/tools/testing/selftests/net/tx_extra_headroom.bpf.c
++++ b/tools/testing/selftests/net/tx_extra_headroom.bpf.c
+@@ -1,5 +1,4 @@
+ // SPDX-License-Identifier: GPL-2.0
+-/* Record the headroom fields of a test packet. */
+ #include <stdbool.h>
+ #include <linux/bpf.h>
+ #include <linux/if_ether.h>
+@@ -12,6 +11,9 @@
+ #include <bpf/bpf_helpers.h>
+ 
+ #define UDP_TEST_PORT 9999
++#define PUSH_LEN 20
++#define PUSH_LONG_LEN 102
++#define PUSH_MARK 0x1d
+ 
+ struct net_device {
+ 	unsigned short needed_headroom;
+@@ -34,6 +36,8 @@ __u32 tx_extra_headroom;
+ __u32 xdp_headroom;
+ bool pp_recycle;
+ __u32 headroom;
++__u32 pushes;
++bool reallocated;
+ 
+ static bool is_test_packet(struct __sk_buff *skb)
+ {
+@@ -86,4 +90,56 @@ int record(struct __sk_buff *skb)
+ 	return TCX_NEXT;
+ }
+ 
++static int push(struct __sk_buff *skb, int len)
++{
++	struct sk_buff *kskb;
++	unsigned char *head;
++	int ret;
++
++	if (skb->mark != PUSH_MARK && !is_test_packet(skb))
++		return TCX_NEXT;
++
++	kskb = bpf_cast_to_kern_ctx(skb);
++	headroom = kskb->data - kskb->head;
++
++	/* pskb_expand_head() always allocates a new skb->head. */
++	head = kskb->head;
++	ret = bpf_skb_adjust_room(skb, len, BPF_ADJ_ROOM_MAC, 0);
++	if (kskb->head != head)
++		reallocated = true;
++	if (!ret)
++		pushes++;
++
++	/* The next program cannot parse the packet after the push. */
++	skb->mark = PUSH_MARK;
++	return TCX_NEXT;
++}
++
++SEC("tcx/egress")
++int push_untagged(struct __sk_buff *skb)
++{
++	return push(skb, PUSH_LEN);
++}
++
++SEC("tcx/egress")
++__tx_extra_headroom(20)
++int push_tagged(struct __sk_buff *skb)
++{
++	return push(skb, PUSH_LEN);
++}
++
++SEC("tcx/egress")
++__tx_extra_headroom(102)
++int push_tagged_long(struct __sk_buff *skb)
++{
++	return push(skb, PUSH_LONG_LEN);
++}
++
++SEC("tcx/egress")
++__tx_extra_headroom(512)
++int tag_max(struct __sk_buff *skb)
++{
++	return TCX_NEXT;
++}
++
+ char _license[] SEC("license") = "GPL";
+diff --git a/tools/testing/selftests/net/tx_extra_headroom.py b/tools/testing/selftests/net/tx_extra_headroom.py
+index b8e7304bf933..3974cea5ee6f 100755
+--- a/tools/testing/selftests/net/tx_extra_headroom.py
++++ b/tools/testing/selftests/net/tx_extra_headroom.py
+@@ -7,7 +7,7 @@ import socket
+ import struct
+ from pathlib import Path
+ 
+-from lib.py import ksft_run, ksft_exit, ksft_eq, ksft_gt
++from lib.py import ksft_run, ksft_exit, ksft_eq, ksft_ge, ksft_gt
+ from lib.py import KsftSkipEx, KsftFailEx
+ from lib.py import ksft_busy_wait, ksft_variants, KsftNamedVariant
+ from lib.py import cmd, defer, ip, bpftool, bpf_prog_map_ids
+@@ -18,8 +18,11 @@ XDP_OBJ = Path(__file__).parent / "lib/xdp_dummy.bpf.o"
+ XDP_HELPER = Path(__file__).parent / "lib/xdp_helper"
+ PIN_DIR = Path("/sys/fs/bpf/tx_extra_headroom")
+ PORT = 9999  # UDP_TEST_PORT in tx_extra_headroom.bpf.c
++PUSH_LEN = 20  # PUSH_LEN in tx_extra_headroom.bpf.c
++PUSH_LONG_LEN = 102  # PUSH_LONG_LEN in tx_extra_headroom.bpf.c
+ ETH_P_ALL = 0x0003
+ XDP_PACKET_HEADROOM = 256
++TX_EXTRA_HEADROOM_MAX = 512  # NETDEV_TX_EXTRA_HEADROOM_MAX
+ 
+ 
+ def _setup_addrs(peer_ns, dev, peer):
+@@ -270,6 +273,94 @@ def test_bridge_vxlan() -> None:
+     ksft_eq(bss["headroom"], headroom)
+ 
+ 
++@ksft_variants([
++    KsftNamedVariant("untagged", "push_untagged", 0, True),
++    KsftNamedVariant("tagged", "push_tagged", PUSH_LEN, False),
++])
++def test_push(prog, tx_extra_headroom, reallocated) -> None:
++    """Check that the tag of a tcx program avoids a reallocation."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        _attach_tcx("veth0", "egress", prog)
++        _send_udp4()
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["pushes"], 1)
++    ksft_eq(bss["tx_extra_headroom"], tx_extra_headroom)
++    ksft_eq(bss["reallocated"], reallocated)
++
++
++def test_push_detach() -> None:
++    """Check that detaching the tagged program clears tx_extra_headroom."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        _attach_tcx("veth0", "egress", "push_tagged")
++        _send_udp4()
++        ksft_eq(_read_bss(map_id)["tx_extra_headroom"], PUSH_LEN)
++        # Without a program argument, bpftool detaches the last program.
++        bpftool("net detach tcx_egress dev veth0")
++        _send_udp4()
++        ksft_eq(_read_bss(map_id)["tx_extra_headroom"], 0)
++
++
++def test_push_peer_xdp() -> None:
++    """Check that the tag and XDP on the peer add up."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        _attach_tcx("veth0", "egress", "push_tagged")
++        _attach_xdp(peer_ns)
++        _send_udp4()
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["pushes"], 1)
++    ksft_eq(bss["tx_extra_headroom"], PUSH_LEN)
++    ksft_eq(bss["xdp_headroom"], XDP_PACKET_HEADROOM)
++    ksft_ge(bss["headroom"] - PUSH_LEN, XDP_PACKET_HEADROOM,
++            "headroom left for XDP after the push")
++
++
++def test_push_two_progs() -> None:
++    """Check that the tags of two tcx programs add up, rounded up to 4."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        _attach_tcx("veth0", "egress", "push_tagged")
++        _attach_tcx("veth0", "egress", "push_tagged_long")
++        _send_udp4()
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["pushes"], 2)
++    ksft_eq(bss["tx_extra_headroom"], (PUSH_LEN + PUSH_LONG_LEN + 3) // 4 * 4)
++    ksft_eq(bss["reallocated"], False, "a push reallocated the head")
++
++
++def test_tag_max() -> None:
++    """Check that the maximum tag is accepted and that the sum is limited."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        _attach_tcx("veth0", "egress", "tag_max")
++        _attach_tcx("veth0", "egress", "push_tagged")
++        _send_udp4()
++        bss = _read_bss(map_id)
++        _attach_xdp(peer_ns)
++        _send_udp4()
++        bss_xdp = _read_bss(map_id)
++
++    ksft_eq(bss["tx_extra_headroom"], TX_EXTRA_HEADROOM_MAX)
++    ksft_eq(bss_xdp["xdp_headroom"], XDP_PACKET_HEADROOM)
++    # The limit also covers the headroom for XDP on the peer.
++    ksft_eq(bss_xdp["headroom"], bss["headroom"])
++
++
+ def main() -> None:
+     """Run all test cases."""
+     if "/sys/fs/bpf type bpf" not in cmd("mount").stdout:
+@@ -279,7 +370,12 @@ def main() -> None:
+               test_peer_xdp_netkit,
+               test_detach,
+               test_bond,
+-              test_bridge_vxlan])
++              test_bridge_vxlan,
++              test_push,
++              test_push_detach,
++              test_push_peer_xdp,
++              test_push_two_progs,
++              test_tag_max])
+     ksft_exit()
+ 
+ 
+-- 
+2.56.0
+
+From 9d915100ffdd2dd6b5eebdedb1d4ba03382d8c7a Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Thu, 12 Nov 2026 00:16:02 +0000
+Subject: [PATCH net-next v4 10/13] veth: add VETH_INFO_TX_EXTRA_HEADROOM
+
+Packets that a namespace sends through a veth pair can be encapsulated
+on another device, for example by a program at TC egress of the host
+uplink. The veth device cannot see this, so the packets are reallocated
+on the uplink.
+
+Add VETH_INFO_TX_EXTRA_HEADROOM, so that the CNI plugin can set the
+headroom for both devices when it creates the pair. It cannot be changed
+later, like IFLA_NETKIT_HEADROOM.
+
+Write the value to tx_extra_headroom of both devices before they are
+registered, so no program at tcx egress is attached yet. Also keep it in
+struct veth_priv to report it. The value is rounded up to the 4-byte
+unit of tx_extra_headroom, and the rounded value is reported.
+
+IFLA_NETKIT_HEADROOM, added by commit b9ed315d3c4c ("netkit: Allow for
+configuring needed_{head,tail}room"), sets needed_headroom of a netkit
+device. VETH_INFO_TX_EXTRA_HEADROOM sets tx_extra_headroom instead, so
+it does not change the headroom of TCP or forwarded packets. It is a
+uint and not a u16, as commit 374d345d9b5e ("netlink: add
+variable-length / auto integers") recommends.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+The iproute2 patch for VETH_INFO_TX_EXTRA_HEADROOM will be posted after
+this series is accepted.
+
+v4:
+- Write the value to tx_extra_headroom, and drop
+  ndo_get_tx_extra_headroom (Willem). The patch no longer changes core
+  code.
+- Keep the value in struct veth_priv as a byte in units of 4 bytes
+  (Willem).
+
+v2:
+- New patch, replaces IFLA_TX_EXTRA_HEADROOM for headers pushed on
+  another device (Willem, Stephen).
+---
+ Documentation/networking/netdevices.rst |  6 ++++
+ drivers/net/veth.c                      | 38 +++++++++++++++++++++++++
+ include/uapi/linux/veth.h               |  1 +
+ 3 files changed, 45 insertions(+)
+
+diff --git a/Documentation/networking/netdevices.rst b/Documentation/networking/netdevices.rst
+index 2c886d5d4393..add02b23cce8 100644
+--- a/Documentation/networking/netdevices.rst
++++ b/Documentation/networking/netdevices.rst
+@@ -474,6 +474,7 @@ values, each rounded up to a multiple of 4 bytes:
+ 
+ * the headroom that each program at tcx egress of the device declares,
+   added up
++* ``VETH_INFO_TX_EXTRA_HEADROOM`` of a veth device
+ 
+ The headroom of the tcx programs is limited so that the sum stays at
+ most 512 bytes.
+@@ -497,6 +498,11 @@ tail call targets, freplace programs and programs at tcx ingress are
+ ignored. Loading a program whose tag is above 512 or does not parse fails
+ with ``-EINVAL``. Loading a program with two tags fails with ``-EEXIST``.
+ 
++``VETH_INFO_TX_EXTRA_HEADROOM`` is for headers that are pushed on another
++device, for example at TC egress of the uplink. It is set for both
++devices of a veth pair when the pair is created. The kernel reports the
++value rounded up to a multiple of 4 bytes.
++
+ NETDEV_INTERNAL symbol namespace
+ ================================
+ 
+diff --git a/drivers/net/veth.c b/drivers/net/veth.c
+index 911da9893e82..627e948528e1 100644
+--- a/drivers/net/veth.c
++++ b/drivers/net/veth.c
+@@ -82,6 +82,7 @@ struct veth_priv {
+ 	struct bpf_prog		*_xdp_prog;
+ 	struct veth_rq		*rq;
+ 	unsigned int		requested_headroom;
++	u8			tx_extra_headroom; /* in units of 4 bytes */
+ 	netdevice_tracker	peer_tracker;
+ };
+ 
+@@ -1836,6 +1837,7 @@ static int veth_newlink(struct net_device *dev,
+ 	struct net *peer_net = rtnl_newlink_peer_net(params);
+ 	struct nlattr **data = params->data;
+ 	struct nlattr **tb = params->tb;
++	u8 tx_extra_headroom = 0;
+ 	int err;
+ 	struct net_device *peer;
+ 	struct veth_priv *priv;
+@@ -1858,6 +1860,12 @@ static int veth_newlink(struct net_device *dev,
+ 		tbp = tb;
+ 	}
+ 
++	if (data && data[VETH_INFO_TX_EXTRA_HEADROOM]) {
++		u32 headroom = nla_get_uint(data[VETH_INFO_TX_EXTRA_HEADROOM]);
++
++		tx_extra_headroom = DIV_ROUND_UP(headroom, 4);
++	}
++
+ 	if (ifmp && tbp[IFLA_IFNAME]) {
+ 		nla_strscpy(ifname, tbp[IFLA_IFNAME], IFNAMSIZ);
+ 		name_assign_type = NET_NAME_USER;
+@@ -1879,6 +1887,10 @@ static int veth_newlink(struct net_device *dev,
+ 
+ 	netif_inherit_tso_max(peer, dev);
+ 
++	priv = netdev_priv(peer);
++	priv->tx_extra_headroom = tx_extra_headroom;
++	peer->tx_extra_headroom = tx_extra_headroom;
++
+ 	err = veth_init_queues(peer, tbp);
+ 	if (err)
+ 		goto err_register_peer;
+@@ -1912,6 +1924,10 @@ static int veth_newlink(struct net_device *dev,
+ 	else
+ 		snprintf(dev->name, IFNAMSIZ, DRV_NAME "%%d");
+ 
++	priv = netdev_priv(dev);
++	priv->tx_extra_headroom = tx_extra_headroom;
++	dev->tx_extra_headroom = tx_extra_headroom;
++
+ 	err = veth_init_queues(dev, tb);
+ 	if (err)
+ 		goto err_register_dev;
+@@ -1976,9 +1992,29 @@ static void veth_dellink(struct net_device *dev, struct list_head *head)
+ }
+ 
+ static const struct nla_policy veth_policy[VETH_INFO_MAX + 1] = {
++	[VETH_INFO_UNSPEC]	= { .strict_start_type =
++				  VETH_INFO_TX_EXTRA_HEADROOM },
+ 	[VETH_INFO_PEER]	= { .len = sizeof(struct ifinfomsg) },
++	[VETH_INFO_TX_EXTRA_HEADROOM] =
++		NLA_POLICY_MAX(NLA_UINT, NETDEV_TX_EXTRA_HEADROOM_MAX),
+ };
+ 
++static size_t veth_get_size(const struct net_device *dev)
++{
++	return nla_total_size(sizeof(u64)); /* VETH_INFO_TX_EXTRA_HEADROOM */
++}
++
++static int veth_fill_info(struct sk_buff *skb, const struct net_device *dev)
++{
++	const struct veth_priv *priv = netdev_priv(dev);
++
++	if (nla_put_uint(skb, VETH_INFO_TX_EXTRA_HEADROOM,
++			 priv->tx_extra_headroom * 4))
++		return -EMSGSIZE;
++
++	return 0;
++}
++
+ static struct net *veth_get_link_net(const struct net_device *dev)
+ {
+ 	struct veth_priv *priv = netdev_priv(dev);
+@@ -2007,6 +2043,8 @@ static struct rtnl_link_ops veth_link_ops = {
+ 	.policy		= veth_policy,
+ 	.peer_type	= VETH_INFO_PEER,
+ 	.maxtype	= VETH_INFO_MAX,
++	.get_size	= veth_get_size,
++	.fill_info	= veth_fill_info,
+ 	.get_link_net	= veth_get_link_net,
+ 	.get_num_tx_queues	= veth_get_num_queues,
+ 	.get_num_rx_queues	= veth_get_num_queues,
+diff --git a/include/uapi/linux/veth.h b/include/uapi/linux/veth.h
+index 52b58e587e23..04cb408e5b3a 100644
+--- a/include/uapi/linux/veth.h
++++ b/include/uapi/linux/veth.h
+@@ -5,6 +5,7 @@
+ enum {
+ 	VETH_INFO_UNSPEC,
+ 	VETH_INFO_PEER,
++	VETH_INFO_TX_EXTRA_HEADROOM,
+ 
+ 	__VETH_INFO_MAX
+ #define VETH_INFO_MAX	(__VETH_INFO_MAX - 1)
+-- 
+2.56.0
+
+From 6d7e103a5f9818cb42c227a0317481ff3d43d3af Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Thu, 12 Nov 2026 00:16:02 +0000
+Subject: [PATCH net-next v4 11/13] netlink: specs: rt-link: add veth
+ attributes
+
+Describe the veth attributes in rt-link.yaml, so that YNL can set and
+read them. The next patch uses them to test VETH_INFO_TX_EXTRA_HEADROOM.
+
+YNL includes linux/veth.h from the source tree with get_hdr_inc, which
+needs the source header guard to differ from the installed one. Prefix
+the guard with _UAPI, as commit 8066e388be48 ("net: add UAPI to the
+header guard in various network headers") did for other network
+headers. headers_install strips the prefix, so the installed header does
+not change.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v3:
+- Add the maximum of tx-extra-headroom (Sashiko).
+
+v2:
+- New patch.
+---
+ Documentation/netlink/specs/rt-link.yaml | 16 ++++++++++++++++
+ include/uapi/linux/veth.h                |  4 ++--
+ tools/net/ynl/Makefile.deps              |  3 ++-
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/netlink/specs/rt-link.yaml b/Documentation/netlink/specs/rt-link.yaml
+index 81b58633911d..c7967a9b3cc6 100644
+--- a/Documentation/netlink/specs/rt-link.yaml
++++ b/Documentation/netlink/specs/rt-link.yaml
+@@ -2368,6 +2368,19 @@ attribute-sets:
+         name: mode
+         type: u8
+         enum: ovpn-mode
++  -
++    name: linkinfo-veth-attrs
++    name-prefix: veth-info-
++    header: linux/veth.h
++    attributes:
++      -
++        name: peer
++        type: binary
++      -
++        name: tx-extra-headroom
++        type: uint
++        checks:
++          max: 512
+ 
+ sub-messages:
+   -
+@@ -2427,6 +2440,9 @@ sub-messages:
+       -
+         value: ovpn
+         attribute-set: linkinfo-ovpn-attrs
++      -
++        value: veth
++        attribute-set: linkinfo-veth-attrs
+   -
+     name: linkinfo-member-data-msg
+     formats:
+diff --git a/include/uapi/linux/veth.h b/include/uapi/linux/veth.h
+index 04cb408e5b3a..d22a29b1bbb2 100644
+--- a/include/uapi/linux/veth.h
++++ b/include/uapi/linux/veth.h
+@@ -1,6 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+-#ifndef __NET_VETH_H_
+-#define __NET_VETH_H_
++#ifndef _UAPI__NET_VETH_H_
++#define _UAPI__NET_VETH_H_
+ 
+ enum {
+ 	VETH_INFO_UNSPEC,
+diff --git a/tools/net/ynl/Makefile.deps b/tools/net/ynl/Makefile.deps
+index f8850444d240..39abd83c014f 100644
+--- a/tools/net/ynl/Makefile.deps
++++ b/tools/net/ynl/Makefile.deps
+@@ -43,7 +43,8 @@ CFLAGS_psp:=$(call get_hdr_inc,_LINUX_PSP_H,psp.h)
+ CFLAGS_rt-addr:=$(call get_hdr_inc,__LINUX_RTNETLINK_H,rtnetlink.h) \
+ 	$(call get_hdr_inc,__LINUX_IF_ADDR_H,if_addr.h)
+ CFLAGS_rt-link:=$(call get_hdr_inc,__LINUX_RTNETLINK_H,rtnetlink.h) \
+-	$(call get_hdr_inc,_LINUX_IF_LINK_H,if_link.h)
++	$(call get_hdr_inc,_LINUX_IF_LINK_H,if_link.h) \
++	$(call get_hdr_inc,__NET_VETH_H_,veth.h)
+ CFLAGS_rt-neigh:=$(call get_hdr_inc,__LINUX_RTNETLINK_H,rtnetlink.h) \
+ 	$(call get_hdr_inc,__LINUX_NEIGHBOUR_H,neighbour.h)
+ CFLAGS_rt-nexthop:=$(call get_hdr_inc,__LINUX_RTNETLINK_H,rtnetlink.h) \
+-- 
+2.56.0
+
+From c1e3d5d5652b61be0151dde2a4732b3a9511b071 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Thu, 12 Nov 2026 00:17:04 +0000
+Subject: [PATCH net-next v4 12/13] selftests: net: tx_extra_headroom: test the
+ veth attribute
+
+Create a veth pair with VETH_INFO_TX_EXTRA_HEADROOM set to 62 bytes
+through YNL and move the peer to another netns.
+
+test_veth_info checks that both devices report 64, the value rounded
+up to 4 bytes, and that tx_extra_headroom of the peer is 64.
+
+test_veth_info_tag attaches a program with a tag at tcx egress of the
+sending device. With a tag of 20, tx_extra_headroom must be 84. With a
+tag of 512, it must be 512, because tcx limits its part so that the sum
+stays at most 512 bytes. After the program is detached it must be 64
+again.
+
+test_veth_info_forward forwards the packet from the peer to a second
+veth pair, where a program pushes 20 bytes at tcx egress. With the
+attribute set to 20, the push does not reallocate skb->head. Without the
+attribute, it does.
+
+test_veth_info_above_max checks that a value above 512 is rejected.
+
+The helpers leave the RtnlFamily socket to garbage collection, as
+link_netns.py does.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- Check the rounding. In a separate case, check the limit with a tag of
+  512 and the value after the tagged program is detached, instead of
+  the sum with XDP.
+- Check the sum of the attribute and a tag of 20.
+- Check a push on another device after forwarding.
+
+v3:
+- Check the value set at creation at tcx ingress of the peer (Sashiko).
+
+v2:
+- Test VETH_INFO_TX_EXTRA_HEADROOM with YNL only (Jakub). The IFLA
+  tests of v1 4/8 are gone, so the patch no longer carries
+  David Keogh's sign-off.
+- Drop the VLAN case of v1 4/8. In v2 no code copies
+  tx_extra_headroom to a stacked device.
+---
+ .../selftests/net/tx_extra_headroom.py        | 111 +++++++++++++++++-
+ 1 file changed, 107 insertions(+), 4 deletions(-)
+
+diff --git a/tools/testing/selftests/net/tx_extra_headroom.py b/tools/testing/selftests/net/tx_extra_headroom.py
+index 3974cea5ee6f..e0a54c7c881c 100755
+--- a/tools/testing/selftests/net/tx_extra_headroom.py
++++ b/tools/testing/selftests/net/tx_extra_headroom.py
+@@ -3,15 +3,17 @@
+ 
+ """Tests for tx_extra_headroom."""
+ 
++import errno
+ import socket
+ import struct
+ from pathlib import Path
+ 
+-from lib.py import ksft_run, ksft_exit, ksft_eq, ksft_ge, ksft_gt
++from lib.py import ksft_run, ksft_exit, ksft_eq, ksft_ge, ksft_gt, ksft_raises
+ from lib.py import KsftSkipEx, KsftFailEx
+ from lib.py import ksft_busy_wait, ksft_variants, KsftNamedVariant
+ from lib.py import cmd, defer, ip, bpftool, bpf_prog_map_ids
+ from lib.py import NetNS, NetNSEnter
++from lib.py import Netlink, NlError, RtnlFamily
+ 
+ BPF_OBJ = Path(__file__).parent / "tx_extra_headroom.bpf.o"
+ XDP_OBJ = Path(__file__).parent / "lib/xdp_dummy.bpf.o"
+@@ -38,9 +40,34 @@ def _setup_addrs(peer_ns, dev, peer):
+         ip(f"neigh replace {addr} lladdr {peer_mac} dev {dev} nud permanent")
+ 
+ 
+-def _setup_veth(peer_ns):
++def _add_veth(tx_extra_headroom):
++    """Create veth0 and veth1 with VETH_INFO_TX_EXTRA_HEADROOM through YNL."""
++    # Without names, the peer is created first and becomes veth0.
++    rtnl = RtnlFamily()
++    rtnl.newlink(
++        {
++            "linkinfo": {
++                "kind": "veth",
++                "data": {"tx-extra-headroom": tx_extra_headroom},
++            },
++        },
++        flags=[Netlink.NLM_F_CREATE, Netlink.NLM_F_EXCL],
++    )
++
++
++def _veth_tx_extra_headroom(name):
++    """Return VETH_INFO_TX_EXTRA_HEADROOM of veth device name."""
++    rtnl = RtnlFamily()
++    link = rtnl.getlink({"ifname": name})
++    return link["linkinfo"]["data"]["tx-extra-headroom"]
++
++
++def _setup_veth(peer_ns, tx_extra_headroom=None):
+     """Create veth0 in the current netns and its peer veth1 in peer_ns."""
+-    ip("link add veth0 type veth peer name veth1")
++    if tx_extra_headroom is None:
++        ip("link add veth0 type veth peer name veth1")
++    else:
++        _add_veth(tx_extra_headroom)
+     ip(f"link set veth1 netns {peer_ns}")
+     _setup_addrs(peer_ns, "veth0", "veth1")
+ 
+@@ -361,6 +388,78 @@ def test_tag_max() -> None:
+     ksft_eq(bss_xdp["headroom"], bss["headroom"])
+ 
+ 
++def test_veth_info() -> None:
++    """Check VETH_INFO_TX_EXTRA_HEADROOM on both devices of the pair."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns, 62)
++        map_id = _load_progs()
++        # 62 is rounded up to 4 bytes.
++        ksft_eq(_veth_tx_extra_headroom("veth0"), 64)
++        with NetNSEnter(str(peer_ns)):
++            ksft_eq(_veth_tx_extra_headroom("veth1"), 64)
++            _attach_tcx("veth1", "ingress", "record")
++        _send_udp4()
++        ksft_busy_wait(lambda: _read_bss(map_id)["count"] == 1)
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["tx_extra_headroom"], 64)
++
++
++@ksft_variants([
++    KsftNamedVariant("sum", "push_tagged", 64 + PUSH_LEN),
++    KsftNamedVariant("limit", "tag_max", TX_EXTRA_HEADROOM_MAX),
++])
++def test_veth_info_tag(prog, tx_extra_headroom) -> None:
++    """Check that a tag adds to VETH_INFO_TX_EXTRA_HEADROOM until detach."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns, 62)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        _attach_tcx("veth0", "egress", prog)
++        _send_udp4()
++        ksft_eq(_read_bss(map_id)["tx_extra_headroom"], tx_extra_headroom)
++        bpftool("net detach tcx_egress dev veth0")
++        _send_udp4()
++        ksft_eq(_read_bss(map_id)["tx_extra_headroom"], 64)
++
++
++@ksft_variants([
++    KsftNamedVariant("default", None, True),
++    KsftNamedVariant("attribute", PUSH_LEN, False),
++])
++def test_veth_info_forward(tx_extra_headroom, reallocated) -> None:
++    """Check that the attribute leaves room for a push on another device."""
++    with NetNS() as send_ns, NetNS() as fwd_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(fwd_ns, tx_extra_headroom)
++        ip("route add 198.51.100.0/24 via 192.0.2.2")
++        map_id = _load_progs()
++        with NetNSEnter(str(fwd_ns)):
++            with open("/proc/sys/net/ipv4/ip_forward", "w",
++                      encoding="utf-8") as f:
++                f.write("1")
++            ip("link add veth2 type veth peer name veth3")
++            ip("addr add 198.51.100.1/24 dev veth2")
++            ip("link set veth2 up")
++            ip("link set veth3 up")
++            ip("neigh add 198.51.100.2 lladdr 02:00:00:00:00:03 dev veth2 "
++               "nud permanent")
++            _attach_tcx("veth2", "egress", "push_untagged")
++        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
++            s.sendto(b"x", ("198.51.100.2", PORT))
++        ksft_busy_wait(lambda: _read_bss(map_id)["pushes"] == 1)
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["pushes"], 1)
++    ksft_eq(bss["reallocated"], reallocated)
++
++
++def test_veth_info_above_max() -> None:
++    """Check that a value above the maximum is rejected."""
++    with NetNS() as ns, NetNSEnter(str(ns)), ksft_raises(NlError) as cm:
++        _add_veth(TX_EXTRA_HEADROOM_MAX + 1)
++    ksft_eq(cm.exception.error, errno.ERANGE)
++
++
+ def main() -> None:
+     """Run all test cases."""
+     if "/sys/fs/bpf type bpf" not in cmd("mount").stdout:
+@@ -375,7 +474,11 @@ def main() -> None:
+               test_push_detach,
+               test_push_peer_xdp,
+               test_push_two_progs,
+-              test_tag_max])
++              test_tag_max,
++              test_veth_info,
++              test_veth_info_tag,
++              test_veth_info_forward,
++              test_veth_info_above_max])
+     ksft_exit()
+ 
+ 
+-- 
+2.56.0
+
+From fc1315d407e8a2c4534dbfb87d443386490bec52 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Thu, 3 Dec 2026 14:13:55 +0000
+Subject: [PATCH net-next v4 13/13] selftests: net: tx_extra_headroom: test
+ that TCP is unchanged
+
+TCP reserves MAX_TCP_HEADER of headroom when it allocates an skb, and
+tx_extra_headroom does not change that. ip_finish_output2() and
+ip6_finish_output2() check the headroom against LL_RESERVED_SPACE(),
+so a large tx_extra_headroom must not make them reallocate a TCP skb.
+
+Send a TCP SYN over IPv4 and over IPv6 and record its headroom at tcx
+egress of veth0. Then attach a program with a decl tag of 512 bytes,
+send another SYN and check that the headroom is the same.
+
+The test packet filter matches TCP as well as UDP, so UDP_TEST_PORT
+becomes TEST_PORT.
+
+Suggested-by: David Keogh <dkeogh@amazon.com>
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+v4:
+- New patch.
+---
+ .../selftests/net/tx_extra_headroom.bpf.c     |  9 +++--
+ .../selftests/net/tx_extra_headroom.py        | 37 ++++++++++++++++++-
+ 2 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/tools/testing/selftests/net/tx_extra_headroom.bpf.c b/tools/testing/selftests/net/tx_extra_headroom.bpf.c
+index d04f4fad7de8..5860fffbdfaf 100644
+--- a/tools/testing/selftests/net/tx_extra_headroom.bpf.c
++++ b/tools/testing/selftests/net/tx_extra_headroom.bpf.c
+@@ -10,7 +10,7 @@
+ #include <bpf/bpf_endian.h>
+ #include <bpf/bpf_helpers.h>
+ 
+-#define UDP_TEST_PORT 9999
++#define TEST_PORT 9999
+ #define PUSH_LEN 20
+ #define PUSH_LONG_LEN 102
+ #define PUSH_MARK 0x1d
+@@ -49,23 +49,24 @@ static bool is_test_packet(struct __sk_buff *skb)
+ 	if (skb->protocol == bpf_htons(ETH_P_IP)) {
+ 		if (bpf_skb_load_bytes(skb, ETH_HLEN, &iph, sizeof(iph)))
+ 			return false;
+-		if (iph.protocol != IPPROTO_UDP)
++		if (iph.protocol != IPPROTO_UDP && iph.protocol != IPPROTO_TCP)
+ 			return false;
+ 		off = ETH_HLEN + sizeof(iph);
+ 	} else if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
+ 		if (bpf_skb_load_bytes(skb, ETH_HLEN, &ip6h, sizeof(ip6h)))
+ 			return false;
+-		if (ip6h.nexthdr != IPPROTO_UDP)
++		if (ip6h.nexthdr != IPPROTO_UDP && ip6h.nexthdr != IPPROTO_TCP)
+ 			return false;
+ 		off = ETH_HLEN + sizeof(ip6h);
+ 	} else {
+ 		return false;
+ 	}
+ 
++	/* TCP has the destination port at the same offset as UDP. */
+ 	if (bpf_skb_load_bytes(skb, off, &udph, sizeof(udph)))
+ 		return false;
+ 
+-	return udph.dest == bpf_htons(UDP_TEST_PORT);
++	return udph.dest == bpf_htons(TEST_PORT);
+ }
+ 
+ /* Attached at tcx ingress and at tcx egress. */
+diff --git a/tools/testing/selftests/net/tx_extra_headroom.py b/tools/testing/selftests/net/tx_extra_headroom.py
+index e0a54c7c881c..3b0399efcd3d 100755
+--- a/tools/testing/selftests/net/tx_extra_headroom.py
++++ b/tools/testing/selftests/net/tx_extra_headroom.py
+@@ -19,7 +19,7 @@ BPF_OBJ = Path(__file__).parent / "tx_extra_headroom.bpf.o"
+ XDP_OBJ = Path(__file__).parent / "lib/xdp_dummy.bpf.o"
+ XDP_HELPER = Path(__file__).parent / "lib/xdp_helper"
+ PIN_DIR = Path("/sys/fs/bpf/tx_extra_headroom")
+-PORT = 9999  # UDP_TEST_PORT in tx_extra_headroom.bpf.c
++PORT = 9999  # TEST_PORT in tx_extra_headroom.bpf.c
+ PUSH_LEN = 20  # PUSH_LEN in tx_extra_headroom.bpf.c
+ PUSH_LONG_LEN = 102  # PUSH_LONG_LEN in tx_extra_headroom.bpf.c
+ ETH_P_ALL = 0x0003
+@@ -112,6 +112,20 @@ def _send_udp6():
+         s.sendto(b"x", ("2001:db8::2", PORT))
+ 
+ 
++def _send_tcp4():
++    """Send one TCP SYN from veth0 to veth1."""
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
++        s.setblocking(False)
++        s.connect_ex(("192.0.2.2", PORT))
++
++
++def _send_tcp6():
++    """Send one TCP SYN from veth0 to veth1 over IPv6."""
++    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
++        s.setblocking(False)
++        s.connect_ex(("2001:db8::2", PORT))
++
++
+ def _csum(data):
+     """Return the Internet checksum of data."""
+     data += b"\0" * (len(data) % 2)
+@@ -388,6 +402,26 @@ def test_tag_max() -> None:
+     ksft_eq(bss_xdp["headroom"], bss["headroom"])
+ 
+ 
++@ksft_variants([
++    KsftNamedVariant("tcp4", _send_tcp4),
++    KsftNamedVariant("tcp6", _send_tcp6),
++])
++def test_tcp(send) -> None:
++    """Check that tx_extra_headroom does not change the headroom of TCP."""
++    with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
++        _setup_veth(peer_ns)
++        map_id = _load_progs()
++        _attach_tcx("veth0", "egress", "record")
++        send()
++        headroom = _read_bss(map_id)["headroom"]
++        _attach_tcx("veth0", "egress", "tag_max")
++        send()
++        bss = _read_bss(map_id)
++
++    ksft_eq(bss["tx_extra_headroom"], TX_EXTRA_HEADROOM_MAX)
++    ksft_eq(bss["headroom"], headroom)
++
++
+ def test_veth_info() -> None:
+     """Check VETH_INFO_TX_EXTRA_HEADROOM on both devices of the pair."""
+     with NetNS() as send_ns, NetNS() as peer_ns, NetNSEnter(str(send_ns)):
+@@ -475,6 +509,7 @@ def main() -> None:
+               test_push_peer_xdp,
+               test_push_two_progs,
+               test_tag_max,
++              test_tcp,
+               test_veth_info,
+               test_veth_info_tag,
+               test_veth_info_forward,
+-- 
+2.56.0
+

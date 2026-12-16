@@ -1,0 +1,126 @@
+fatal: ambiguous argument 'b297340771f71d758b5106dddfdcf7e19a21e6a0^..HEAD': unknown revision or path not in the working tree.
+Use '--' to separate paths from revisions, like this:
+'git <command> [<revision>...] -- [<file>...]'
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu10/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu11/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu12/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu13/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu14/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu15/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu16/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu17/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu18/power/energy_perf_bias: Permission denied
+./bench.sh: line 89: echo: write error: Device or resource busy
+./bench.sh: line 90: /sys/devices/system/cpu/cpu19/power/energy_perf_bias: Permission denied
+08:56:53 start: 7.4.0-rc5-txhr4+, variants v4 series, tests pass drop, sizes 64 1400, results ~/vkh-bench/results/2026-12-16/bench-results.tsv
+08:56:53 veth = v4
+08:56:53 count v4 pass 64
+08:57:09 count v4 pass 1400
+08:57:24 count v4 drop 64
+08:57:44 count v4 drop 1400
+08:58:04 veth = series
+08:58:04 count series pass 64
+08:58:20 count series pass 1400
+08:58:35 count series drop 64
+08:58:55 count series drop 1400
+08:59:15 veth = v4
+08:59:15 round 1 v4 pass 64
+08:59:34 RESULT pass-64 v4 1 pps 238507  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=99.06 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3580028 vethB0_txdrop=0 vethB1_rx=3579992 vethB1_rxdrop=0
+08:59:34 round 1 v4 pass 1400
+08:59:54 RESULT pass-1400 v4 1 pps 225730  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=99.11 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3388204 vethB0_txdrop=0 vethB1_rx=3388194 vethB1_rxdrop=0
+08:59:54 round 1 v4 drop 64
+09:00:17 RESULT drop-64 v4 1 pps 412295  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=2.63 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6188587 vethB0_txdrop=0 vethB1_rx=6188560 vethB1_rxdrop=0
+09:00:17 round 1 v4 drop 1400
+09:00:41 RESULT drop-1400 v4 1 pps 376094  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.17 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=5645182 vethB0_txdrop=0 vethB1_rx=5645181 vethB1_rxdrop=0
+09:00:41 veth = series
+09:00:41 round 1 series pass 64
+09:01:00 RESULT pass-64 series 1 pps 258638  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=97.42 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3882171 vethB0_txdrop=0 vethB1_rx=3882142 vethB1_rxdrop=0
+09:01:00 round 1 series pass 1400
+09:01:20 RESULT pass-1400 series 1 pps 243505  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=97.89 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3655040 vethB0_txdrop=0 vethB1_rx=3655003 vethB1_rxdrop=0
+09:01:20 round 1 series drop 64
+09:01:43 RESULT drop-64 series 1 pps 448240  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.23 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6728135 vethB0_txdrop=0 vethB1_rx=6728112 vethB1_rxdrop=0
+09:01:43 round 1 series drop 1400
+09:02:07 RESULT drop-1400 series 1 pps 431376  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.22 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6474975 vethB0_txdrop=0 vethB1_rx=6474912 vethB1_rxdrop=0
+09:02:07 veth = series
+09:02:07 round 2 series pass 64
+09:02:26 RESULT pass-64 series 2 pps 257213  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=97.79 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3860766 vethB0_txdrop=0 vethB1_rx=3860752 vethB1_rxdrop=0
+09:02:26 round 2 series pass 1400
+09:02:46 RESULT pass-1400 series 2 pps 255211  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=96.58 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3830685 vethB0_txdrop=0 vethB1_rx=3830716 vethB1_rxdrop=0
+09:02:46 round 2 series drop 64
+09:03:09 RESULT drop-64 series 2 pps 447952  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.23 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6723807 vethB0_txdrop=0 vethB1_rx=6723785 vethB1_rxdrop=0
+09:03:09 round 2 series drop 1400
+09:03:33 RESULT drop-1400 series 2 pps 421690  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.19 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6329579 vethB0_txdrop=0 vethB1_rx=6329562 vethB1_rxdrop=0
+09:03:33 veth = v4
+09:03:33 round 2 v4 pass 64
+09:03:52 RESULT pass-64 v4 2 pps 239683  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=99.06 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3597653 vethB0_txdrop=0 vethB1_rx=3597658 vethB1_rxdrop=0
+09:03:52 round 2 v4 pass 1400
+09:04:12 RESULT pass-1400 v4 2 pps 225672  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=97.55 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3387318 vethB0_txdrop=0 vethB1_rx=3387320 vethB1_rxdrop=0
+09:04:12 round 2 v4 drop 64
+09:04:35 RESULT drop-64 v4 2 pps 414322  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.16 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6218992 vethB0_txdrop=0 vethB1_rx=6218944 vethB1_rxdrop=0
+09:04:35 round 2 v4 drop 1400
+09:04:58 RESULT drop-1400 v4 2 pps 369313  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.20 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=5543417 vethB0_txdrop=0 vethB1_rx=5543415 vethB1_rxdrop=0
+09:04:59 veth = v4
+09:04:59 round 3 v4 pass 64
+09:05:18 RESULT pass-64 v4 3 pps 240996  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=98.92 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3617347 vethB0_txdrop=0 vethB1_rx=3617366 vethB1_rxdrop=0
+09:05:18 round 3 v4 pass 1400
+09:05:38 RESULT pass-1400 v4 3 pps 227229  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=98.06 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3410716 vethB0_txdrop=0 vethB1_rx=3410705 vethB1_rxdrop=0
+09:05:38 round 3 v4 drop 64
+09:06:01 RESULT drop-64 v4 3 pps 409694  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.17 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6149549 vethB0_txdrop=0 vethB1_rx=6149514 vethB1_rxdrop=0
+09:06:01 round 3 v4 drop 1400
+09:06:24 RESULT drop-1400 v4 3 pps 360954  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.16 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=5417960 vethB0_txdrop=0 vethB1_rx=5417957 vethB1_rxdrop=0
+09:06:25 veth = series
+09:06:25 round 3 series pass 64
+09:06:44 RESULT pass-64 series 3 pps 248785  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=98.97 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3734272 vethB0_txdrop=0 vethB1_rx=3734262 vethB1_rxdrop=0
+09:06:44 round 3 series pass 1400
+09:07:04 RESULT pass-1400 series 3 pps 251103  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=95.72 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3769043 vethB0_txdrop=0 vethB1_rx=3769056 vethB1_rxdrop=0
+09:07:04 round 3 series drop 64
+09:07:27 RESULT drop-64 series 3 pps 443939  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.20 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6663636 vethB0_txdrop=0 vethB1_rx=6663633 vethB1_rxdrop=0
+09:07:27 round 3 series drop 1400
+09:07:50 RESULT drop-1400 series 3 pps 417722  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.16 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6270007 vethB0_txdrop=0 vethB1_rx=6269972 vethB1_rxdrop=0
+09:07:51 veth = series
+09:07:51 round 4 series pass 64
+09:08:10 RESULT pass-64 series 4 pps 256607  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=97.66 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3851648 vethB0_txdrop=0 vethB1_rx=3851672 vethB1_rxdrop=0
+09:08:10 round 4 series pass 1400
+09:08:29 RESULT pass-1400 series 4 pps 256517  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=95.79 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3850438 vethB0_txdrop=0 vethB1_rx=3850375 vethB1_rxdrop=0
+09:08:29 round 4 series drop 64
+09:08:53 RESULT drop-64 series 4 pps 436240  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.23 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6548002 vethB0_txdrop=0 vethB1_rx=6548015 vethB1_rxdrop=0
+09:08:53 round 4 series drop 1400
+09:09:16 RESULT drop-1400 series 4 pps 426517  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.26 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6402087 vethB0_txdrop=0 vethB1_rx=6402049 vethB1_rxdrop=0
+09:09:17 veth = v4
+09:09:17 round 4 v4 pass 64
+09:09:36 RESULT pass-64 v4 4 pps 237744  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=98.79 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3568607 vethB0_txdrop=0 vethB1_rx=3568575 vethB1_rxdrop=0
+09:09:36 round 4 v4 pass 1400
+09:09:55 RESULT pass-1400 v4 4 pps 225392  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=99.51 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3383167 vethB0_txdrop=0 vethB1_rx=3383162 vethB1_rxdrop=0
+09:09:55 round 4 v4 drop 64
+09:10:19 RESULT drop-64 v4 4 pps 412396  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.26 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6190120 vethB0_txdrop=0 vethB1_rx=6190109 vethB1_rxdrop=0
+09:10:19 round 4 v4 drop 1400
+09:10:42 RESULT drop-1400 v4 4 pps 377812  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.23 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=5671013 vethB0_txdrop=0 vethB1_rx=5670994 vethB1_rxdrop=0
+09:10:43 veth = v4
+09:10:43 round 5 v4 pass 64
+09:11:02 RESULT pass-64 v4 5 pps 238320  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=98.84 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3577265 vethB0_txdrop=0 vethB1_rx=3577249 vethB1_rxdrop=0
+09:11:02 round 5 v4 pass 1400
+09:11:21 RESULT pass-1400 v4 5 pps 225863  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=98.21 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3390234 vethB0_txdrop=0 vethB1_rx=3390229 vethB1_rxdrop=0
+09:11:21 round 5 v4 drop 64
+09:11:45 RESULT drop-64 v4 5 pps 415327  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.26 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6234112 vethB0_txdrop=0 vethB1_rx=6234134 vethB1_rxdrop=0
+09:11:45 round 5 v4 drop 1400
+09:12:08 RESULT drop-1400 v4 5 pps 376496  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.21 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=5651266 vethB0_txdrop=0 vethB1_rx=5651243 vethB1_rxdrop=0
+09:12:09 veth = series
+09:12:09 round 5 series pass 64
+09:12:28 RESULT pass-64 series 5 pps 257757  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=96.32 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3868982 vethB0_txdrop=0 vethB1_rx=3868952 vethB1_rxdrop=0
+09:12:28 round 5 series pass 1400
+09:12:47 RESULT pass-1400 series 5 pps 246411  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=97.09 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=3698689 vethB0_txdrop=0 vethB1_rx=3698685 vethB1_rxdrop=0
+09:12:47 round 5 series drop 64
+09:13:11 RESULT drop-64 series 5 pps 450950  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.34 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6768856 vethB0_txdrop=0 vethB1_rx=6768827 vethB1_rxdrop=0
+09:13:11 round 5 series drop 1400
+09:13:34 RESULT drop-1400 series 5 pps 426877  cpu2_busy=100.00 cpu2_mhz=2400 cpu4_busy=0.34 cpu4_mhz=2400 dt=15.01 vethB0_rx=1 vethB0_tx=6407478 vethB0_txdrop=0 vethB1_rx=6407423 vethB1_rxdrop=0
+09:13:34 veth = series
+09:13:34 round 6 series pass 64
