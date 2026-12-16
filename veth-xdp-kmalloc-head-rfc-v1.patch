@@ -121,7 +121,7 @@ index 601019ea1e82..62dedac69d8c 100644
 -- 
 2.56.0
 
-From 620f472f384908d6c1d335a66cf2725e82ad7d17 Mon Sep 17 00:00:00 2001
+From f4880adbc04f5073241cdfdfd1ab703b3b82043f Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:03:58 +0000
 Subject: [RFC PATCH net-next 3/4] veth: copy a kmalloced head only for XDP_TX
@@ -145,16 +145,18 @@ Copy a kmalloced head after the program instead, and only for XDP_TX and
 XDP_REDIRECT. Before the program, copy only a cloned skb. The copy
 starts from the xdp_buff, so it keeps the changes of the program,
 including the metadata, and the headroom that the program left. If the
-copy fails, veth drops the packet and counts it in rx_drops. With GRO
-on, an skb that veth no longer copies is aggregated as without XDP.
-skb_gro_receive() chains a kmalloced head on the frag_list instead of
-adding it as a frag.
+copy fails, veth drops the packet and counts it in rx_drops.
 
 The copy must fit in one page, so that it stays linear for a program
 without frags support. The program therefore gets XDP_PACKET_HEADROOM
 of headroom and a frame of at most PAGE_SIZE, as after a page_pool
 copy. A kmalloced head that does not fit in a page is still copied
 before the program runs.
+
+This also changes how GRO merges skbs after XDP_PASS. The copy used to
+give each skb a page frag head, and skb_gro_receive() added that head
+as a frag. Without the copy, skb_gro_receive() puts a kmalloced head on
+the frag_list, as it does when no program is attached.
 
 Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
 ---
@@ -249,7 +251,7 @@ index 62dedac69d8c..742c8de4f537 100644
 -- 
 2.56.0
 
-From a91abe7df0348a1ad756e83d1761529dc094eb9d Mon Sep 17 00:00:00 2001
+From cf408bc2d956db607baf233c180f9192d9648eec Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:09:20 +0000
 Subject: [RFC PATCH net-next 4/4] selftests: net: veth: test native XDP with a
