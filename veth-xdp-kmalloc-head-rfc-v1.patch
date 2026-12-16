@@ -121,37 +121,37 @@ index 601019ea1e82..62dedac69d8c 100644
 -- 
 2.56.0
 
-From 118e5fe31e76619adb242a9151f05bab2cc79bab Mon Sep 17 00:00:00 2001
+From 5876b7592d3f4f96fa8b850c44b3ea3f0ee75c76 Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:03:58 +0000
 Subject: [RFC PATCH net-next 3/4] veth: copy a kmalloced head only for XDP_TX
  and XDP_REDIRECT
 
-veth_convert_skb_to_xdp_buff() copies the skb into the page_pool when
-skb_head_is_locked() is true, i.e. when the skb is cloned or its head
-was allocated with kmalloc. Locally generated skbs have a kmalloced
-head, so native XDP on veth copies every one of them, even when the
-skb has enough headroom and the program returns XDP_PASS or XDP_DROP.
+Native XDP on veth copies every locally generated skb into the
+page_pool before the program runs. veth_convert_skb_to_xdp_buff()
+copies an skb when skb_head_is_locked() is true, and this is true for
+every kmalloced head. The copy happens even when the skb already has
+XDP_PACKET_HEADROOM of headroom and the program returns XDP_PASS or
+XDP_DROP.
 
-The head only has to be in a page for XDP_TX and XDP_REDIRECT: the
-xdp_frame takes a page reference on it in veth_xdp_get(), and the skb
-is freed before the frame is sent (see commit 7c10131803e4 ("veth: Fix
-use after free in XDP_REDIRECT")). For XDP_PASS the skb continues up
-the stack, and for XDP_DROP it is freed. Generic XDP does not check
-head_frag either.
+Only XDP_TX and XDP_REDIRECT need the head in a page. They send the
+buffer as an xdp_frame after the skb is freed, so veth_xdp_get() takes
+a page reference on the head (see commit 7c10131803e4 ("veth: Fix use
+after free in XDP_REDIRECT")). XDP_PASS passes the skb up the stack
+and XDP_DROP frees it. Generic XDP also runs programs on a kmalloced
+head.
 
-So check only skb_cloned() before running the program, and copy a
-kmalloced head afterwards for XDP_TX and XDP_REDIRECT. The copy starts
-from the xdp_buff, so it keeps what the program changed, including the
-metadata. If the copy fails, the packet is dropped and counted in
-rx_drops.
+Copy a kmalloced head after the program instead, and only for XDP_TX
+and XDP_REDIRECT. Before the program, copy only a cloned skb. The copy
+starts from the xdp_buff, so it keeps the changes of the program,
+including the metadata, and the headroom that the program left. If the
+copy fails, veth drops the packet and counts it in rx_drops.
 
-A kmalloced head can be larger than a page. To keep the copy linear,
-also for programs without frags support, the program sees the same
-limits as with a page_pool copy: XDP_PACKET_HEADROOM of headroom and a
-frame of at most PAGE_SIZE. The copy then keeps whatever headroom the
-program left. A kmalloced head that does not fit in a page is still
-copied before the program runs.
+The copy must fit in one page, so that it stays linear for a program
+without frags support. The program therefore gets XDP_PACKET_HEADROOM
+of headroom and a frame of at most PAGE_SIZE, as after a page_pool
+copy. A kmalloced head that does not fit in a page is still copied
+before the program runs.
 
 Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
 ---
@@ -246,7 +246,7 @@ index 62dedac69d8c..742c8de4f537 100644
 -- 
 2.56.0
 
-From 1669c7c9bd0e3fb59f6a3fe9b3a3bd1efdac688f Mon Sep 17 00:00:00 2001
+From f26dca7c7f241eb7399843da86d0c4a12b5c070c Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:09:20 +0000
 Subject: [RFC PATCH net-next 4/4] selftests: net: veth: test native XDP with a
@@ -273,7 +273,7 @@ Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
  1 file changed, 44 insertions(+)
 
 diff --git a/tools/testing/selftests/net/veth.sh b/tools/testing/selftests/net/veth.sh
-index a7aa1a677916..101dba72e485 100755
+index a7aa1a677916..9c3724a94f43 100755
 --- a/tools/testing/selftests/net/veth.sh
 +++ b/tools/testing/selftests/net/veth.sh
 @@ -300,6 +300,14 @@ chk_gro() {
@@ -298,7 +298,7 @@ index a7aa1a677916..101dba72e485 100755
 +create_ns
 +ip netns exec $NS_SRC sysctl -qw net.ipv6.conf.veth$SRC.disable_ipv6=1
 +ip netns exec $NS_DST sysctl -qw net.ipv6.conf.veth$DST.disable_ipv6=1
-+ip -n $NS_DST link set dev veth$DST xdpdrv object ${BPF_FILE} section xdp
++ip -n $NS_DST link set dev veth$DST xdp object ${BPF_FILE} section xdp
 +xdp=$?
 +# ARP packets get no XDP headroom and are copied, so use static neighbours
 +mac=`ip netns exec $NS_DST cat /sys/class/net/veth$DST/address`
