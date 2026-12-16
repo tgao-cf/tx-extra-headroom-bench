@@ -81,6 +81,6 @@ reboot. When it exits, it loads the in-tree veth again.
 | `bench.sh` | `build`: kernel, both `veth.ko`, bpftool, turbostat, BPF objects. `run`: tuning, count runs, then the rounds |
 | `bench.bt` | bpftrace counters on vethB1: skbs by head type and headroom, copies, the CPU of the NAPI |
 | `txhr-v4.patch` | The tx_extra_headroom v4 series |
-| `veth-xdp-kmalloc-head-rfc-v1.patch` | The RFC. The results come from an earlier revision whose `drivers/net/veth.c` differs only in comments |
+| `veth-xdp-kmalloc-head-rfc-v1.patch` | The RFC. The results come from an earlier revision. Its `drivers/net/veth.c` differs only in comments. The RFC also changes one line of `skb_pp_cow_data()`, which gives the same truesize for the `XDP_PACKET_HEADROOM` that these tests use |
 | `table.py` | The results table from `bench-results.tsv` |
 | `results/<date>/` | `bench-results.tsv`, `run.log`, `logs/`, `env-*.txt`, `kernel.txt` (the tree: base, v4 and the RFC; the kernel binary has base and v4), `veth-series.diff` |

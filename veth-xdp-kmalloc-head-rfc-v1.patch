@@ -1,7 +1,50 @@
-From caa386899d72653964959e7a81c52494ab4cbe24 Mon Sep 17 00:00:00 2001
+From 805464899f31db4701c706da87db0f9fc4baabc2 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Wed, 16 Dec 2026 20:42:09 +0000
+Subject: [RFC PATCH net-next 1/4] net: keep skb_shared_info aligned in
+ skb_pp_cow_data()
+
+skb_pp_cow_data() allocates SKB_HEAD_ALIGN(size) + headroom bytes and
+passes this truesize to napi_build_skb(), which puts skb_shared_info at
+the end of the buffer. So skb_shared_info is aligned only if headroom
+is a multiple of SMP_CACHE_BYTES. page_pool aligns the offset of each
+fragment, but it returns the truesize of a fragment unchanged.
+
+All callers pass XDP_PACKET_HEADROOM, which is a multiple of
+SMP_CACHE_BYTES on all architectures. A following patch in veth passes
+the headroom that an XDP program left, and that headroom can have any
+value.
+
+Align size + headroom instead. For XDP_PACKET_HEADROOM, the truesize
+does not change. The truesize stays within PAGE_SIZE, because
+max_head_size already keeps size + headroom within
+SKB_WITH_OVERHEAD(PAGE_SIZE), which is a multiple of SMP_CACHE_BYTES.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+ net/core/skbuff.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/core/skbuff.c b/net/core/skbuff.c
+index 07405863676a..0f54e2b6066f 100644
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -975,7 +975,7 @@ int skb_pp_cow_data(struct page_pool *pool, struct sk_buff **pskb,
+ 		return -ENOMEM;
+ 
+ 	size = min_t(u32, skb->len, max_head_size);
+-	truesize = SKB_HEAD_ALIGN(size) + headroom;
++	truesize = SKB_HEAD_ALIGN(size + headroom);
+ 	data = page_pool_dev_alloc_va(pool, &truesize);
+ 	if (!data)
+ 		return -ENOMEM;
+-- 
+2.56.0
+
+From 4cdc82972fd2aac6320f3efc4c0e8b9a56b7ecdd Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:03:45 +0000
-Subject: [RFC PATCH net-next 1/3] veth: move the xdp_buff setup out of
+Subject: [RFC PATCH net-next 2/4] veth: move the xdp_buff setup out of
  veth_convert_skb_to_xdp_buff()
 
 Move the xdp_buff setup from veth_convert_skb_to_xdp_buff() into a new
@@ -78,10 +121,10 @@ index 601019ea1e82..62dedac69d8c 100644
 -- 
 2.56.0
 
-From d8e5b76ebaa9d9f05ebad748c9635280f6db4903 Mon Sep 17 00:00:00 2001
+From 118e5fe31e76619adb242a9151f05bab2cc79bab Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:03:58 +0000
-Subject: [RFC PATCH net-next 2/3] veth: copy a kmalloced head only for XDP_TX
+Subject: [RFC PATCH net-next 3/4] veth: copy a kmalloced head only for XDP_TX
  and XDP_REDIRECT
 
 veth_convert_skb_to_xdp_buff() copies the skb into the page_pool when
@@ -203,14 +246,14 @@ index 62dedac69d8c..742c8de4f537 100644
 -- 
 2.56.0
 
-From 10713377e3cfe9de69f752e498c9efcaa8caa028 Mon Sep 17 00:00:00 2001
+From 1669c7c9bd0e3fb59f6a3fe9b3a3bd1efdac688f Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:09:20 +0000
-Subject: [RFC PATCH net-next 3/3] selftests: net: veth: test native XDP with a
+Subject: [RFC PATCH net-next 4/4] selftests: net: veth: test native XDP with a
  kmalloced head
 
-Check that native XDP on veth copies a locally generated skb only for
-XDP_TX.
+Check that native XDP on veth copies a locally generated skb for XDP_TX
+but not for XDP_PASS.
 
 The tx_extra_headroom series reserves XDP_PACKET_HEADROOM in the skbs
 that ping sends, because the veth peer has XDP. So only the kmalloced
@@ -218,53 +261,62 @@ head can cause a copy. The test counts copies with the page_pool stats
 of the receiving veth, which allocates from its page_pool only to copy
 an skb.
 
-Add an XDP_PASS case that checks that ping gets its replies and that no
-skb is copied. Extend the XDP_TX case to check that the frames sent back
-were copied. The XDP_PASS case uses static neighbours, because ARP
-packets get no XDP headroom and would be copied.
+Add an XDP_PASS case that checks that all 5 pings get a reply and that
+no skb is copied. Extend the XDP_TX case to check that the frames sent
+back were copied. The XDP_PASS case uses static neighbours, because ARP
+packets get no XDP headroom and would be copied. Without page_pool
+stats, both cases skip the copy check.
 
 Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
 ---
- tools/testing/selftests/net/veth.sh | 34 +++++++++++++++++++++++++++++
- 1 file changed, 34 insertions(+)
+ tools/testing/selftests/net/veth.sh | 44 +++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
 
 diff --git a/tools/testing/selftests/net/veth.sh b/tools/testing/selftests/net/veth.sh
-index a7aa1a677916..6fb6d6f3d205 100755
+index a7aa1a677916..101dba72e485 100755
 --- a/tools/testing/selftests/net/veth.sh
 +++ b/tools/testing/selftests/net/veth.sh
-@@ -300,6 +300,12 @@ chk_gro() {
+@@ -300,6 +300,14 @@ chk_gro() {
  	fi
  }
  
-+# veth takes pages from its page_pool only to copy an skb
++# veth takes pages from its page_pool only to copy an skb. Prints nothing
++# without page_pool stats.
 +pp_allocs() {
 +	ip netns exec $BASE$1 ethtool -S veth$1 | \
-+		awk '/rx_pp_alloc_(fast|slow):/ {s += $2} END {print s + 0}'
++		awk '/rx_pp_alloc_(fast|slow):/ {n++; s += $2}
++		     END {if (n) print s}'
 +}
 +
  __change_channels()
  {
  	local cur_cpu
-@@ -482,6 +488,30 @@ ip netns exec $NS_DST ethtool -K veth$DST rx-udp-gro-forwarding on
+@@ -482,6 +490,36 @@ ip netns exec $NS_DST ethtool -K veth$DST rx-udp-gro-forwarding on
  chk_gro "        - aggregation with TSO off" 1
  cleanup
  
 +create_ns
 +ip netns exec $NS_SRC sysctl -qw net.ipv6.conf.veth$SRC.disable_ipv6=1
 +ip netns exec $NS_DST sysctl -qw net.ipv6.conf.veth$DST.disable_ipv6=1
-+ip -n $NS_DST link set dev veth$DST xdp object ${BPF_FILE} section xdp
++ip -n $NS_DST link set dev veth$DST xdpdrv object ${BPF_FILE} section xdp
++xdp=$?
 +# ARP packets get no XDP headroom and are copied, so use static neighbours
 +mac=`ip netns exec $NS_DST cat /sys/class/net/veth$DST/address`
 +ip -n $NS_SRC neigh replace $BM_NET_V4$DST lladdr $mac dev veth$SRC
 +mac=`ip netns exec $NS_SRC cat /sys/class/net/veth$SRC/address`
 +ip -n $NS_DST neigh replace $BM_NET_V4$SRC lladdr $mac dev veth$DST
-+ip netns exec $NS_SRC ping -qc 5 -i 0.01 -W 1 $BM_NET_V4$DST >/dev/null
++ip netns exec $NS_SRC ping -qc 5 -i 0.01 -w 2 $BM_NET_V4$DST >/dev/null
 +rc=$?
 +allocs=`pp_allocs $DST`
 +printf "%-60s" "xdp_pass of locally generated packets"
-+if [ $rc -ne 0 ]; then
-+	echo " fail - no reply to ping"
++if [ $xdp -ne 0 ]; then
++	echo " fail - cannot attach XDP"
 +	ret=1
++elif [ $rc -ne 0 ]; then
++	echo " fail - ping did not get 5 replies"
++	ret=1
++elif [ -z "$allocs" ]; then
++	echo " skip - no page_pool stats"
 +elif [ $allocs -ne 0 ]; then
 +	echo " fail - packets copied for XDP_PASS"
 +	ret=1
@@ -276,7 +328,7 @@ index a7aa1a677916..6fb6d6f3d205 100755
  create_ns
  ip netns exec $NS_SRC sysctl -qw net.ipv6.conf.veth$SRC.disable_ipv6=1
  ip netns exec $NS_DST sysctl -qw net.ipv6.conf.veth$DST.disable_ipv6=1
-@@ -495,6 +525,7 @@ tx=`ip netns exec $NS_DST ethtool -S veth$DST | \
+@@ -495,6 +533,7 @@ tx=`ip netns exec $NS_DST ethtool -S veth$DST | \
      awk '/rx_queue_[0-9]+_xdp_tx:/ {s += $2} END {print s + 0}'`
  rx=`ip netns exec $NS_SRC ethtool -S veth$SRC | \
      awk '/rx_queue_[0-9]+_xdp_packets:/ {s += $2} END {print s + 0}'`
@@ -284,10 +336,12 @@ index a7aa1a677916..6fb6d6f3d205 100755
  printf "%-60s" "xdp_tx to peer with gro on"
  if [ $tx -ne 5 ]; then
  	echo " fail - $tx frames sent back, expected 5"
-@@ -502,6 +533,9 @@ if [ $tx -ne 5 ]; then
+@@ -502,6 +541,11 @@ if [ $tx -ne 5 ]; then
  elif [ $rx -ne 5 ]; then
  	echo " fail - $rx frames received by the peer NAPI, expected 5"
  	ret=1
++elif [ -z "$allocs" ]; then
++	echo " ok - copies not counted, no page_pool stats"
 +elif [ $allocs -eq 0 ]; then
 +	echo " fail - frames sent back without a copy"
 +	ret=1
