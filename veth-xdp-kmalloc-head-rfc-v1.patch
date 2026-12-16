@@ -1,0 +1,299 @@
+From caa386899d72653964959e7a81c52494ab4cbe24 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Wed, 9 Dec 2026 13:03:45 +0000
+Subject: [RFC PATCH net-next 1/3] veth: move the xdp_buff setup out of
+ veth_convert_skb_to_xdp_buff()
+
+Move the xdp_buff setup from veth_convert_skb_to_xdp_buff() into a new
+helper, veth_xdp_init_buff(), which takes the rxq info as an argument.
+A following patch calls it again to set up the xdp_buff from a copy of
+the skb made after the XDP program has run.
+
+No functional change.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+ drivers/net/veth.c | 35 +++++++++++++++++++++--------------
+ 1 file changed, 21 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/net/veth.c b/drivers/net/veth.c
+index 601019ea1e82..62dedac69d8c 100644
+--- a/drivers/net/veth.c
++++ b/drivers/net/veth.c
+@@ -780,26 +780,15 @@ static void veth_xdp_get(struct xdp_buff *xdp)
+ 		netmem_inc_ref(skb_frag_netmem(&sinfo->frags[i]));
+ }
+ 
+-static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
+-					struct xdp_buff *xdp,
+-					struct sk_buff **pskb)
++static void veth_xdp_init_buff(struct xdp_buff *xdp,
++			       struct xdp_rxq_info *rxq, struct sk_buff *skb)
+ {
+-	struct sk_buff *skb = *pskb;
+ 	u32 frame_sz;
+ 
+-	if (skb_shared(skb) || skb_head_is_locked(skb) ||
+-	    skb_is_nonlinear(skb) ||
+-	    skb_headroom(skb) < XDP_PACKET_HEADROOM) {
+-		if (skb_pp_cow_data(rq->page_pool, pskb, XDP_PACKET_HEADROOM))
+-			goto drop;
+-
+-		skb = *pskb;
+-	}
+-
+ 	/* SKB "head" area always have tailroom for skb_shared_info */
+ 	frame_sz = skb_end_pointer(skb) - skb->head;
+ 	frame_sz += SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+-	xdp_init_buff(xdp, frame_sz, &rq->xdp_rxq);
++	xdp_init_buff(xdp, frame_sz, rxq);
+ 	xdp_prepare_buff(xdp, skb->head, skb_headroom(skb),
+ 			 skb_headlen(skb), true);
+ 
+@@ -809,6 +798,24 @@ static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
+ 	} else {
+ 		xdp_buff_clear_frags_flag(xdp);
+ 	}
++}
++
++static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
++					struct xdp_buff *xdp,
++					struct sk_buff **pskb)
++{
++	struct sk_buff *skb = *pskb;
++
++	if (skb_shared(skb) || skb_head_is_locked(skb) ||
++	    skb_is_nonlinear(skb) ||
++	    skb_headroom(skb) < XDP_PACKET_HEADROOM) {
++		if (skb_pp_cow_data(rq->page_pool, pskb, XDP_PACKET_HEADROOM))
++			goto drop;
++
++		skb = *pskb;
++	}
++
++	veth_xdp_init_buff(xdp, &rq->xdp_rxq, skb);
+ 	*pskb = skb;
+ 
+ 	return 0;
+-- 
+2.56.0
+
+From d8e5b76ebaa9d9f05ebad748c9635280f6db4903 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Wed, 9 Dec 2026 13:03:58 +0000
+Subject: [RFC PATCH net-next 2/3] veth: copy a kmalloced head only for XDP_TX
+ and XDP_REDIRECT
+
+veth_convert_skb_to_xdp_buff() copies the skb into the page_pool when
+skb_head_is_locked() is true, i.e. when the skb is cloned or its head
+was allocated with kmalloc. Locally generated skbs have a kmalloced
+head, so native XDP on veth copies every one of them, even when the
+skb has enough headroom and the program returns XDP_PASS or XDP_DROP.
+
+The head only has to be in a page for XDP_TX and XDP_REDIRECT: the
+xdp_frame takes a page reference on it in veth_xdp_get(), and the skb
+is freed before the frame is sent (see commit 7c10131803e4 ("veth: Fix
+use after free in XDP_REDIRECT")). For XDP_PASS the skb continues up
+the stack, and for XDP_DROP it is freed. Generic XDP does not check
+head_frag either.
+
+So check only skb_cloned() before running the program, and copy a
+kmalloced head afterwards for XDP_TX and XDP_REDIRECT. The copy starts
+from the xdp_buff, so it keeps what the program changed, including the
+metadata. If the copy fails, the packet is dropped and counted in
+rx_drops.
+
+A kmalloced head can be larger than a page. To keep the copy linear,
+also for programs without frags support, the program sees the same
+limits as with a page_pool copy: XDP_PACKET_HEADROOM of headroom and a
+frame of at most PAGE_SIZE. The copy then keeps whatever headroom the
+program left. A kmalloced head that does not fit in a page is still
+copied before the program runs.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+ drivers/net/veth.c | 46 +++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/veth.c b/drivers/net/veth.c
+index 62dedac69d8c..742c8de4f537 100644
+--- a/drivers/net/veth.c
++++ b/drivers/net/veth.c
+@@ -783,13 +783,22 @@ static void veth_xdp_get(struct xdp_buff *xdp)
+ static void veth_xdp_init_buff(struct xdp_buff *xdp,
+ 			       struct xdp_rxq_info *rxq, struct sk_buff *skb)
+ {
++	u32 headroom = skb_headroom(skb);
+ 	u32 frame_sz;
+ 
+ 	/* SKB "head" area always have tailroom for skb_shared_info */
+ 	frame_sz = skb_end_pointer(skb) - skb->head;
+ 	frame_sz += SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
++	/* A kmalloced head gets the headroom and at most the size of a
++	 * page_pool copy, so that veth_xdp_copy_head() keeps it linear.
++	 */
++	if (!skb->head_frag) {
++		frame_sz = min_t(u32, frame_sz - headroom + XDP_PACKET_HEADROOM,
++				 PAGE_SIZE);
++		headroom = XDP_PACKET_HEADROOM;
++	}
+ 	xdp_init_buff(xdp, frame_sz, rxq);
+-	xdp_prepare_buff(xdp, skb->head, skb_headroom(skb),
++	xdp_prepare_buff(xdp, skb->data - headroom, headroom,
+ 			 skb_headlen(skb), true);
+ 
+ 	if (skb_shinfo(skb)->nr_frags) {
+@@ -806,9 +815,11 @@ static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
+ {
+ 	struct sk_buff *skb = *pskb;
+ 
+-	if (skb_shared(skb) || skb_head_is_locked(skb) ||
++	if (skb_shared(skb) || skb_cloned(skb) ||
+ 	    skb_is_nonlinear(skb) ||
+-	    skb_headroom(skb) < XDP_PACKET_HEADROOM) {
++	    skb_headroom(skb) < XDP_PACKET_HEADROOM ||
++	    (!skb->head_frag && skb_headlen(skb) >
++	     SKB_WITH_OVERHEAD(PAGE_SIZE - XDP_PACKET_HEADROOM))) {
+ 		if (skb_pp_cow_data(rq->page_pool, pskb, XDP_PACKET_HEADROOM))
+ 			goto drop;
+ 
+@@ -826,6 +837,29 @@ static int veth_convert_skb_to_xdp_buff(struct veth_rq *rq,
+ 	return -ENOMEM;
+ }
+ 
++/* An xdp_frame holds a page reference on the head, so copy a kmalloced
++ * head into the page_pool, with the changes made by the program.
++ */
++static int veth_xdp_copy_head(struct veth_rq *rq, struct xdp_buff *xdp,
++			      struct sk_buff **pskb)
++{
++	u32 headroom = xdp->data_meta - xdp->data_hard_start;
++	u32 metalen = xdp->data - xdp->data_meta;
++	struct sk_buff *skb = *pskb;
++
++	/* skb->data_len is 0, see veth_convert_skb_to_xdp_buff() */
++	skb->data = xdp->data_meta;
++	skb->len = xdp->data_end - xdp->data_meta;
++	skb_set_tail_pointer(skb, skb->len);
++	if (skb_pp_cow_data(rq->page_pool, pskb, headroom))
++		return -ENOMEM;
++
++	veth_xdp_init_buff(xdp, xdp->rxq, *pskb);
++	xdp->data += metalen;
++
++	return 0;
++}
++
+ static struct sk_buff *veth_xdp_rcv_skb(struct veth_rq *rq,
+ 					struct sk_buff *skb,
+ 					struct veth_xdp_tx_bq *bq,
+@@ -857,6 +891,12 @@ static struct sk_buff *veth_xdp_rcv_skb(struct veth_rq *rq,
+ 
+ 	act = bpf_prog_run_xdp(xdp_prog, xdp);
+ 
++	if ((act == XDP_TX || act == XDP_REDIRECT) && skb_head_is_locked(skb) &&
++	    veth_xdp_copy_head(rq, xdp, &skb)) {
++		trace_xdp_exception(rq->dev, xdp_prog, act);
++		goto drop;
++	}
++
+ 	switch (act) {
+ 	case XDP_PASS:
+ 		break;
+-- 
+2.56.0
+
+From 10713377e3cfe9de69f752e498c9efcaa8caa028 Mon Sep 17 00:00:00 2001
+From: Tianyi Gao <tianyi@cloudflare.com>
+Date: Wed, 9 Dec 2026 13:09:20 +0000
+Subject: [RFC PATCH net-next 3/3] selftests: net: veth: test native XDP with a
+ kmalloced head
+
+Check that native XDP on veth copies a locally generated skb only for
+XDP_TX.
+
+The tx_extra_headroom series reserves XDP_PACKET_HEADROOM in the skbs
+that ping sends, because the veth peer has XDP. So only the kmalloced
+head can cause a copy. The test counts copies with the page_pool stats
+of the receiving veth, which allocates from its page_pool only to copy
+an skb.
+
+Add an XDP_PASS case that checks that ping gets its replies and that no
+skb is copied. Extend the XDP_TX case to check that the frames sent back
+were copied. The XDP_PASS case uses static neighbours, because ARP
+packets get no XDP headroom and would be copied.
+
+Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
+---
+ tools/testing/selftests/net/veth.sh | 34 +++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/tools/testing/selftests/net/veth.sh b/tools/testing/selftests/net/veth.sh
+index a7aa1a677916..6fb6d6f3d205 100755
+--- a/tools/testing/selftests/net/veth.sh
++++ b/tools/testing/selftests/net/veth.sh
+@@ -300,6 +300,12 @@ chk_gro() {
+ 	fi
+ }
+ 
++# veth takes pages from its page_pool only to copy an skb
++pp_allocs() {
++	ip netns exec $BASE$1 ethtool -S veth$1 | \
++		awk '/rx_pp_alloc_(fast|slow):/ {s += $2} END {print s + 0}'
++}
++
+ __change_channels()
+ {
+ 	local cur_cpu
+@@ -482,6 +488,30 @@ ip netns exec $NS_DST ethtool -K veth$DST rx-udp-gro-forwarding on
+ chk_gro "        - aggregation with TSO off" 1
+ cleanup
+ 
++create_ns
++ip netns exec $NS_SRC sysctl -qw net.ipv6.conf.veth$SRC.disable_ipv6=1
++ip netns exec $NS_DST sysctl -qw net.ipv6.conf.veth$DST.disable_ipv6=1
++ip -n $NS_DST link set dev veth$DST xdp object ${BPF_FILE} section xdp
++# ARP packets get no XDP headroom and are copied, so use static neighbours
++mac=`ip netns exec $NS_DST cat /sys/class/net/veth$DST/address`
++ip -n $NS_SRC neigh replace $BM_NET_V4$DST lladdr $mac dev veth$SRC
++mac=`ip netns exec $NS_SRC cat /sys/class/net/veth$SRC/address`
++ip -n $NS_DST neigh replace $BM_NET_V4$SRC lladdr $mac dev veth$DST
++ip netns exec $NS_SRC ping -qc 5 -i 0.01 -W 1 $BM_NET_V4$DST >/dev/null
++rc=$?
++allocs=`pp_allocs $DST`
++printf "%-60s" "xdp_pass of locally generated packets"
++if [ $rc -ne 0 ]; then
++	echo " fail - no reply to ping"
++	ret=1
++elif [ $allocs -ne 0 ]; then
++	echo " fail - packets copied for XDP_PASS"
++	ret=1
++else
++	echo " ok "
++fi
++cleanup
++
+ create_ns
+ ip netns exec $NS_SRC sysctl -qw net.ipv6.conf.veth$SRC.disable_ipv6=1
+ ip netns exec $NS_DST sysctl -qw net.ipv6.conf.veth$DST.disable_ipv6=1
+@@ -495,6 +525,7 @@ tx=`ip netns exec $NS_DST ethtool -S veth$DST | \
+     awk '/rx_queue_[0-9]+_xdp_tx:/ {s += $2} END {print s + 0}'`
+ rx=`ip netns exec $NS_SRC ethtool -S veth$SRC | \
+     awk '/rx_queue_[0-9]+_xdp_packets:/ {s += $2} END {print s + 0}'`
++allocs=`pp_allocs $DST`
+ printf "%-60s" "xdp_tx to peer with gro on"
+ if [ $tx -ne 5 ]; then
+ 	echo " fail - $tx frames sent back, expected 5"
+@@ -502,6 +533,9 @@ if [ $tx -ne 5 ]; then
+ elif [ $rx -ne 5 ]; then
+ 	echo " fail - $rx frames received by the peer NAPI, expected 5"
+ 	ret=1
++elif [ $allocs -eq 0 ]; then
++	echo " fail - frames sent back without a copy"
++	ret=1
+ else
+ 	echo " ok "
+ fi
+-- 
+2.56.0
+

@@ -1,9 +1,9 @@
 #!/bin/bash
-# bench.sh: native XDP on veth with a kmalloc'ed head, on one machine. The kernel runs net-next $BASE plus the
-# tx_extra_headroom v4 series (txhr-v4.mbox), so a locally generated skb has XDP_PACKET_HEADROOM when the veth peer has
+# bench.sh: native XDP on veth with a kmalloced head, on one machine. The kernel runs net-next $BASE plus the
+# tx_extra_headroom v4 series (txhr-v4.patch), so a locally generated skb has XDP_PACKET_HEADROOM when the veth peer has
 # XDP. Two veth.ko from the same tree, swapped in the same boot:
-#   v4:     drivers/net/veth.c of the v4 tree. It copies a kmalloc'ed head before every XDP program run.
-#   series: the same file plus veth-xdp-kmalloc-head-rfc-v1.mbox. It copies only for XDP_TX and XDP_REDIRECT.
+#   v4:     drivers/net/veth.c of the v4 tree. It copies a kmalloced head before every XDP program run.
+#   series: the same file plus veth-xdp-kmalloc-head-rfc-v1.patch. It copies only for XDP_TX and XDP_REDIRECT.
 # UDP from a host socket -> vethB0 -> vethB1 (native XDP, netns hrB): XDP_PASS to netserver, or XDP_DROP.
 # Run as root, in tmux:
 #   ./bench.sh build                       # kernel, both veth.ko, bpftool, turbostat, BPF objects; then reboot
@@ -27,7 +27,7 @@ build() {
   apt-get update -q && apt-get install -yq git build-essential bc bison flex libssl-dev libelf-dev libdw-dev dwarves zstd \
     clang llvm libbpf-dev libcap-dev netperf bpftrace sysstat jq ethtool || die "apt"
   if [ ! -d $T ]; then runuser -u $U -- git init -q $T && G fetch -q --depth 1 $NETNEXT $BASE && G checkout -q --detach FETCH_HEAD &&
-    G am -q $D/txhr-v4.mbox || die "fetch $BASE and git am of v4"; fi
+    G am -q $D/txhr-v4.patch || die "fetch $BASE and git am of v4"; fi
   cd $T || die "cd $T"; [ "$(git rev-parse HEAD~13)" = $BASE ] || die "$T is not $BASE plus the 13 patches of v4"
   mkdir -p $O; { echo "$BASE net-next base"; git log --format='%H %s' $BASE..HEAD; } | tee $O/kernel.txt
   # the distro config cut to the loaded modules; veth stays a module
@@ -42,7 +42,7 @@ build() {
   # series = v4 + the RFC via git am; both veth.ko are built out of tree against this tree
   for v in v4 series; do mkdir -p $M/$v; echo 'obj-m := veth.o' > $M/$v/Makefile; done
   cp drivers/net/veth.c $M/v4/veth.c
-  G am -q $D/veth-xdp-kmalloc-head-rfc-v1.mbox || die "git am of the RFC"
+  G am -q $D/veth-xdp-kmalloc-head-rfc-v1.patch || die "git am of the RFC"
   git log --format='%H %s' -3 | tee -a $O/kernel.txt
   cp drivers/net/veth.c $M/series/veth.c; diff -u $M/v4/veth.c $M/series/veth.c > $O/veth-series.diff
   for v in v4 series; do make -C $T M=$M/$v modules > /dev/null || die "veth.ko $v"

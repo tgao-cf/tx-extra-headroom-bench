@@ -1,4 +1,4 @@
-# Native XDP on veth with a kmalloc'ed head
+# Native XDP on veth with a kmalloced head
 
 > [!TIP]
 > This branch measures the veth follow-up to the tx_extra_headroom series. The benchmarks of the tx_extra_headroom
@@ -7,10 +7,10 @@
 
 Native XDP on veth copies every locally generated skb into the page_pool before the program runs.
 `veth_convert_skb_to_xdp_buff()` copies when `skb_head_is_locked()` is true, and a locally generated skb has a
-kmalloc'ed head. The RFC in `veth-xdp-kmalloc-head-rfc-v1.mbox` copies a kmalloc'ed head only for XDP_TX and
+kmalloced head. The RFC in `veth-xdp-kmalloc-head-rfc-v1.patch` copies a kmalloced head only for XDP_TX and
 XDP_REDIRECT, after the program. This benchmark measures what XDP_PASS and XDP_DROP gain.
 
-The gain needs the tx_extra_headroom series (`txhr-v4.mbox`). Without it, a locally generated skb has less than
+The gain needs the tx_extra_headroom series (`txhr-v4.patch`). Without it, a locally generated skb has less than
 `XDP_PACKET_HEADROOM` of headroom, and veth copies it for the headroom anyway.
 
 ## Setup
@@ -23,7 +23,7 @@ netperf (host netns, CPU 2) -> vethB0 --veth-- vethB1 (native XDP) -> netserver 
 - One kernel: net-next b297340771f7 plus the 13 patches of tx_extra_headroom v4. When vethB1 has XDP, vethB0's
   locally generated skbs get `XDP_PACKET_HEADROOM`.
 - Two `veth.ko`, built out of tree from the same tree and swapped in the same boot:
-  - `v4`: `drivers/net/veth.c` of the v4 tree. It copies a kmalloc'ed head before every program run.
+  - `v4`: `drivers/net/veth.c` of the v4 tree. It copies a kmalloced head before every program run.
   - `series`: the same file after `git am` of the RFC. It does not copy for XDP_PASS and XDP_DROP.
 - A comparison of two kernels is not used. On the xl170, the code layout alone moved the rate of the same kernel by up
   to 13% between builds (see the `main` branch).
@@ -54,7 +54,7 @@ The cycles per packet are those of CPU 2. CPU 2 runs netperf and the XDP program
   1400-byte datagrams. A larger datagram means a larger copy, so the gain grows with the size.
 - The count runs confirm the cause. With `v4`, `skb_pp_cow_data()` runs once for every packet on vethB1. With
   `series`, it runs 8 times in a run of more than 1.5 million packets, for the setup packets. Every packet reaches
-  XDP with a kmalloc'ed head and 272 bytes of headroom, and vethB1's NAPI runs on CPU 2.
+  XDP with a kmalloced head and 272 bytes of headroom, and vethB1's NAPI runs on CPU 2.
 - The lowest and highest rounds of the two variants do not overlap in any row.
 - The run was started with `ROUNDS=10` (the header line of `bench-results.tsv`) and stopped after round 5.
 - dmesg has no warnings (`results/2026-12-16/logs/dmesg-0913.txt`).
@@ -80,7 +80,7 @@ reboot. When it exits, it loads the in-tree veth again.
 |---|---|
 | `bench.sh` | `build`: kernel, both `veth.ko`, bpftool, turbostat, BPF objects. `run`: tuning, count runs, then the rounds |
 | `bench.bt` | bpftrace counters on vethB1: skbs by head type and headroom, copies, the CPU of the NAPI |
-| `txhr-v4.mbox` | The tx_extra_headroom v4 series |
-| `veth-xdp-kmalloc-head-rfc-v1.mbox` | The RFC |
+| `txhr-v4.patch` | The tx_extra_headroom v4 series |
+| `veth-xdp-kmalloc-head-rfc-v1.patch` | The RFC. The results come from an earlier revision whose `drivers/net/veth.c` differs only in comments |
 | `table.py` | The results table from `bench-results.tsv` |
 | `results/<date>/` | `bench-results.tsv`, `run.log`, `logs/`, `env-*.txt`, `kernel.txt` (the tree: base, v4 and the RFC; the kernel binary has base and v4), `veth-series.diff` |
