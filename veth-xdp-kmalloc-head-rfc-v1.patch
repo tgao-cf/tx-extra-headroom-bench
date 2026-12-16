@@ -1,23 +1,27 @@
-From 805464899f31db4701c706da87db0f9fc4baabc2 Mon Sep 17 00:00:00 2001
+From b40aa9b7afa24b6aeadf1dedd2db890aabac7ea7 Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 16 Dec 2026 20:42:09 +0000
 Subject: [RFC PATCH net-next 1/4] net: keep skb_shared_info aligned in
  skb_pp_cow_data()
 
-skb_pp_cow_data() allocates SKB_HEAD_ALIGN(size) + headroom bytes and
-passes this truesize to napi_build_skb(), which puts skb_shared_info at
-the end of the buffer. So skb_shared_info is aligned only if headroom
-is a multiple of SMP_CACHE_BYTES. page_pool aligns the offset of each
-fragment, but it returns the truesize of a fragment unchanged.
+napi_build_skb() puts skb_shared_info at the end of the buffer, so it
+sits at data + truesize minus the aligned size of skb_shared_info. The
+buffer from page_pool starts aligned, so skb_shared_info is aligned
+only if truesize is a multiple of SMP_CACHE_BYTES.
 
-All callers pass XDP_PACKET_HEADROOM, which is a multiple of
-SMP_CACHE_BYTES on all architectures. A following patch in veth passes
-the headroom that an XDP program left, and that headroom can have any
-value.
+skb_pp_cow_data() sets truesize to SKB_HEAD_ALIGN(size) + headroom.
+page_pool aligns the start of each fragment, but not its truesize. So
+truesize is a multiple of SMP_CACHE_BYTES only if headroom is one. All
+callers pass XDP_PACKET_HEADROOM, which is a multiple of
+SMP_CACHE_BYTES, so skb_shared_info is aligned today.
 
-Align size + headroom instead. For XDP_PACKET_HEADROOM, the truesize
-does not change. The truesize stays within PAGE_SIZE, because
-max_head_size already keeps size + headroom within
+A following veth patch passes the headroom that an XDP program left.
+After bpf_xdp_adjust_head(ctx, -14), this headroom is 242 bytes, and
+skb_shared_info is no longer aligned.
+
+Align size + headroom together instead. For XDP_PACKET_HEADROOM, the
+truesize does not change. The truesize also stays within PAGE_SIZE,
+because max_head_size already keeps size + headroom within
 SKB_WITH_OVERHEAD(PAGE_SIZE), which is a multiple of SMP_CACHE_BYTES.
 
 Signed-off-by: Tianyi Gao <tianyi@cloudflare.com>
@@ -41,7 +45,7 @@ index 07405863676a..0f54e2b6066f 100644
 -- 
 2.56.0
 
-From 4cdc82972fd2aac6320f3efc4c0e8b9a56b7ecdd Mon Sep 17 00:00:00 2001
+From 913df539582fc2d061a3fa62d9eca960da37860c Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:03:45 +0000
 Subject: [RFC PATCH net-next 2/4] veth: move the xdp_buff setup out of
@@ -121,7 +125,7 @@ index 601019ea1e82..62dedac69d8c 100644
 -- 
 2.56.0
 
-From f4880adbc04f5073241cdfdfd1ab703b3b82043f Mon Sep 17 00:00:00 2001
+From 2c7e419c471315e4e812284edcf69d3c61d4e34c Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:03:58 +0000
 Subject: [RFC PATCH net-next 3/4] veth: copy a kmalloced head only for XDP_TX
@@ -251,7 +255,7 @@ index 62dedac69d8c..742c8de4f537 100644
 -- 
 2.56.0
 
-From cf408bc2d956db607baf233c180f9192d9648eec Mon Sep 17 00:00:00 2001
+From 76fb40ac0ed31cef27d6a0f08c6009d35742be16 Mon Sep 17 00:00:00 2001
 From: Tianyi Gao <tianyi@cloudflare.com>
 Date: Wed, 9 Dec 2026 13:09:20 +0000
 Subject: [RFC PATCH net-next 4/4] selftests: net: veth: test native XDP with a
